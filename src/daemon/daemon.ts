@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { watch, type FSWatcher } from "chokidar";
-import Database from "better-sqlite3";
+import { closeCachedDbs, openDatabase } from "../core/sqlite.js";
 import { AMUX_HOME, exists, isWithin } from "../core/paths.js";
 import { loadConfig } from "../core/config.js";
 import { log, setLogFile, setQuiet } from "../core/log.js";
-import { writeJson, readTailLines, parseJsonLine } from "../core/jsonl.js";
+import { appendText, openAppend, privateDir, regularFile, writeFileAtomic, writeJson } from "../core/files.js";
+import { readTailLines, parseJsonLine } from "../core/jsonl.js";
 import { getHarnesses } from "../harness/registry.js";
 import { routeSessions, type ContextProject } from "../core/router.js";
 import { discoverSessions, listContextProjects } from "../core/engine.js";
@@ -16,7 +17,8 @@ import * as mirrorIndex from "../mirror/index.js";
 import { mirrorLatestSession } from "../mirror/index.js";
 import { reconcileMirrorDuplicates, shouldSkipMirroredSession } from "../mirror/dedup.js";
 
-export const PID_FILE = path.join(AMUX_HOME, "daemon.pid");
+import { daemonPid, PID_FILE } from "./pid.js";
+export { daemonPid, PID_FILE };
 export const LOG_FILE = path.join(AMUX_HOME, "daemon.log");
 export const HEALTH_FILE = path.join(AMUX_HOME, "daemon-health.json");
 const EVENTS_FILE = path.join(AMUX_HOME, "mirror-events.jsonl");
@@ -29,23 +31,14 @@ function isBenignEmptyError(error: unknown): boolean {
   return /没有可提取的有效对话(?:内容|轮次)|既未找到 Codex 会话，也未找到 Antigravity 会话|未找到 (?:Codex|Antigravity) 在工作区 .* 的活跃会话/.test(msg);
 }
 
-export function daemonPid(): number | null {
-  try {
-    const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
-    if (!Number.isInteger(pid) || pid <= 0) return null;
-    process.kill(pid, 0);
-    const command = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
-    return /\bdaemon\s+run\b/.test(command) ? pid : null;
-  } catch { return null; }
-}
-
 export function startDaemonDetached(cliPath: string): number {
-  fs.mkdirSync(AMUX_HOME, { recursive: true });
-  const out = fs.openSync(LOG_FILE, "a");
+  privateDir(AMUX_HOME);
+  const out = openAppend(LOG_FILE);
   try {
     const child = spawn(process.execPath, [cliPath, "daemon", "run", "--quiet"], {
       detached: true, stdio: ["ignore", out, out], env: process.env,
     });
+    child.once("error", (error) => log("daemon", error.message, "error"));
     child.unref();
     return child.pid ?? 0;
   } finally { fs.closeSync(out); }
@@ -54,8 +47,11 @@ export function startDaemonDetached(cliPath: string): number {
 export function stopDaemon(): boolean {
   const pid = daemonPid();
   if (!pid) return false;
-  process.kill(pid, "SIGTERM");
-  return true;
+  try { process.kill(pid, "SIGTERM"); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
 }
 
 interface PendingMirrorJob {
@@ -70,18 +66,29 @@ interface PendingMirrorJob {
 }
 
 export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
-  fs.mkdirSync(AMUX_HOME, { recursive: true });
+  privateDir(AMUX_HOME);
   if (daemonPid()) throw new Error("amux 后台已在运行");
   // Hold an OS-released SQLite lock for the lifetime of this supervisor.
-  const lock = new Database(path.join(AMUX_HOME, "daemon-lock.sqlite"), { timeout: 0 });
+  const lock = openDatabase(path.join(AMUX_HOME, "daemon-lock.sqlite"), { timeout: 0 });
   try { lock.exec("BEGIN EXCLUSIVE"); } catch {
     lock.close();
     throw new Error("另一个 amux 后台正在启动或运行");
   }
-  try { fs.unlinkSync(PID_FILE); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  try {
+    writeFileAtomic(PID_FILE, String(process.pid));
+    await supervise(opts);
+  } finally {
+    try {
+      if (regularFile(PID_FILE, AMUX_HOME) && fs.readFileSync(PID_FILE, "utf8").trim() === String(process.pid)) fs.unlinkSync(PID_FILE);
+    } catch (error) { log("daemon", String(error), "warn"); }
+    finally { lock.close(); }
+    closeCachedDbs();
+    setLogFile(null);
+    setQuiet(false);
   }
-  fs.writeFileSync(PID_FILE, String(process.pid), { flag: "wx" });
+}
+
+async function supervise(opts: { quiet?: boolean }): Promise<void> {
   setLogFile(LOG_FILE);
   setQuiet(!!opts.quiet);
   const cfg = loadConfig();
@@ -92,7 +99,10 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
   };
   const heartbeat = () => {
     health.heartbeatAt = new Date().toISOString();
-    writeJson(HEALTH_FILE, health);
+    try { writeJson(HEALTH_FILE, health); } catch (error) { log("daemon", String(error), "warn"); }
+  };
+  const appendEvent = (line: string) => {
+    try { appendText(EVENTS_FILE, line); } catch (error) { log("daemon", String(error), "warn"); }
   };
   const recordError = (error: unknown) => {
     health.lastError = error instanceof Error ? error.message : String(error);
@@ -132,7 +142,7 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
     attempts = 0,
     sessionId?: string
   ) => {
-    const baseKey = `${source}:${workspacePath}`;
+    const baseKey = JSON.stringify([source, workspacePath]);
     const existingBase = pending.get(baseKey);
 
     if (!sessionId || !existingBase || existingBase.sessionId === sessionId) {
@@ -167,11 +177,12 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
   };
 
   const refreshProjects = async (apply = false) => {
-    if (projectSyncing) return;
+    if (stopping || projectSyncing || draining) return;
     projectSyncing = true;
     try {
       if (apply && loadRegistry().initialized) {
         const result = await syncProjects({ apply: true });
+        if (result.incomplete) throw new Error(result.hints.join(" "));
         const failures = result.applied.filter((action) => !action.ok);
         if (failures.length) throw new Error(failures.map((action) => action.error).join("\n"));
         if (result.plan.heldDeletes.length) log("projects", `已暂停 ${result.plan.heldDeletes.length} 个待确认删除`, "warn");
@@ -209,7 +220,7 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
   };
 
   const drain = async () => {
-    if (draining || stopping) return;
+    if (draining || stopping || projectSyncing) return;
     draining = true;
     try {
       for (const [key, job] of pending) {
@@ -226,13 +237,13 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
           const result = await mirrorLatestSession(mirrorOpts);
           if (result.skipped && job.attempts > 0) {
             health.lastSuccessAt = new Date().toISOString();
-            fs.appendFileSync(EVENTS_FILE, JSON.stringify({ ...result, sourceAgent: job.source,
+            appendEvent(JSON.stringify({ ...result, sourceAgent: job.source,
               timestamp: health.lastSuccessAt, status: "skipped" }) + "\n");
           }
           if (!result.skipped) {
             health.lastSuccessAt = new Date().toISOString();
             health.syncCount++;
-            fs.appendFileSync(EVENTS_FILE, JSON.stringify({ ...result, sourceAgent: job.source,
+            appendEvent(JSON.stringify({ ...result, sourceAgent: job.source,
               timestamp: health.lastSuccessAt, status: "success" }) + "\n");
             log("mirror", `${job.project} → ${result.targetAgent}「${result.title}」（${result.turnCount} 条消息）`);
           }
@@ -242,7 +253,7 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
             continue;
           }
           recordError(error);
-          fs.appendFileSync(EVENTS_FILE, JSON.stringify({ timestamp: health.lastErrorAt,
+          appendEvent(JSON.stringify({ timestamp: health.lastErrorAt,
             sourceAgent: job.source, targetAgent: job.source === "codex" ? "antigravity" : "codex",
             workspacePath: job.workspacePath, title: job.project, status: "error", error: health.lastError }) + "\n");
           log("mirror", `${job.project} 镜像失败 ${health.lastError}`, "warn");
@@ -256,64 +267,65 @@ export async function runDaemon(opts: { quiet?: boolean } = {}): Promise<void> {
   const timers: NodeJS.Timeout[] = [];
   let resolveStopped: () => void;
   const stopped = new Promise<void>((resolve) => { resolveStopped = resolve; });
-  const cleanup = async () => {
+  let watchTimer: NodeJS.Timeout | undefined;
+  const active = new Set<Promise<void>>();
+  const track = (task: Promise<void>) => {
+    active.add(task);
+    void task.catch(recordError).finally(() => active.delete(task));
+  };
+  const stop = () => { stopping = true; resolveStopped(); };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  try {
+    heartbeat();
+    log("daemon", `amux 后台启动 PID ${process.pid}`);
+    await refreshProjects();
     if (stopping) return;
+    try {
+      const cleaned = await reconcileMirrorDuplicates();
+      if (cleaned.antigravityDeleted > 0 || cleaned.codexArchived > 0) {
+        log("mirror", `已清理历史重复会话（Antigravity 删除 ${cleaned.antigravityDeleted} 个，Codex 归档 ${cleaned.codexArchived} 个）`);
+      }
+    } catch (error) {
+      log("mirror", `清理历史重复会话失败：${error instanceof Error ? error.message : String(error)}`, "warn");
+    }
+    if (stopping) return;
+    scan();
+    // Recover failed channels even when their source is older than the active-session window.
+    const previousChannels = new Map<string, { sourceAgent: "codex" | "antigravity"; workspacePath: string; status: string; error?: string }>();
+    for (const line of regularFile(EVENTS_FILE, AMUX_HOME) ? readTailLines(EVENTS_FILE, 2000) : []) {
+      const event = parseJsonLine<{ sourceAgent: "codex" | "antigravity"; workspacePath: string; status: string; error?: string }>(line);
+      if (typeof event?.workspacePath !== "string" || !path.isAbsolute(event.workspacePath) || !["codex", "antigravity"].includes(event.sourceAgent)) continue;
+      previousChannels.set(`${event.sourceAgent}:${event.workspacePath}`, event);
+    }
+    for (const event of previousChannels.values()) {
+      if (event.status !== "error") continue;
+      if (event.error && isBenignEmptyError(event.error)) continue;
+      const project = projects.find((candidate) => candidate.roots.some((root) => isWithin(event.workspacePath, root)));
+      if (project) schedule(event.workspacePath, event.sourceAgent, project.name, 1);
+    }
+    const initialTargets = currentWatchTargets();
+    for (const t of initialTargets) watchedTargets.add(t);
+    watcher = watch(initialTargets, { ignoreInitial: true, depth: 1 });
+    watcher.on("all", () => {
+      if (stopping || watchTimer) return;
+      watchTimer = setTimeout(() => { watchTimer = undefined; scan(); }, 1000);
+    });
+    watcher.on("error", (error) => { recordError(error); log("daemon", health.lastError, "error"); });
+    timers.push(setInterval(heartbeat, 5000));
+    timers.push(setInterval(scan, 10000));
+    timers.push(setInterval(() => track(drain()), 500));
+    timers.push(setInterval(() => track(refreshProjects(true)), 60000));
+    log("daemon", `监听 ${projects.length} 个项目，10 秒扫描兜底，5 秒健康心跳`);
+    await stopped;
+  } finally {
     stopping = true;
     timers.forEach(clearInterval);
-    await watcher?.close();
-    // Let a current mirror finish before releasing ownership.
-    while (draining) await new Promise((resolve) => setTimeout(resolve, 100));
-    try {
-      if (fs.readFileSync(PID_FILE, "utf8").trim() === String(process.pid)) fs.unlinkSync(PID_FILE);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") log("daemon", String(error), "warn");
-    } finally { lock.close(); }
+    if (watchTimer) clearTimeout(watchTimer);
+    try { await watcher?.close(); } catch (error) { log("daemon", String(error), "warn"); }
+    await Promise.allSettled(active);
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
     log("daemon", "amux 后台已停止");
-    resolveStopped!();
-  };
-  process.once("SIGINT", () => { void cleanup(); });
-  process.once("SIGTERM", () => { void cleanup(); });
-  heartbeat();
-  log("daemon", `amux 后台启动 PID ${process.pid}`);
-  await refreshProjects();
-  if (stopping) return;
-  try {
-    const cleaned = await reconcileMirrorDuplicates();
-    if (cleaned.antigravityDeleted > 0 || cleaned.codexArchived > 0) {
-      log("mirror", `已清理历史重复会话（Antigravity 删除 ${cleaned.antigravityDeleted} 个，Codex 归档 ${cleaned.codexArchived} 个）`);
-    }
-  } catch (error) {
-    log("mirror", `清理历史重复会话失败：${error instanceof Error ? error.message : String(error)}`, "warn");
   }
-  if (stopping) return;
-  scan();
-  // Recover failed channels even when their source is older than the active-session window.
-  const previousChannels = new Map<string, { sourceAgent: "codex" | "antigravity"; workspacePath: string; status: string; error?: string }>();
-  for (const line of readTailLines(EVENTS_FILE, 2000)) {
-    const event = parseJsonLine<{ sourceAgent: "codex" | "antigravity"; workspacePath: string; status: string; error?: string }>(line);
-    if (!event?.workspacePath || !["codex", "antigravity"].includes(event.sourceAgent)) continue;
-    previousChannels.set(`${event.sourceAgent}:${event.workspacePath}`, event);
-  }
-  for (const event of previousChannels.values()) {
-    if (event.status !== "error") continue;
-    if (event.error && isBenignEmptyError(event.error)) continue;
-    const project = projects.find((candidate) => candidate.roots.some((root) => isWithin(event.workspacePath, root)));
-    if (project) schedule(event.workspacePath, event.sourceAgent, project.name, 1);
-  }
-  const initialTargets = currentWatchTargets();
-  for (const t of initialTargets) watchedTargets.add(t);
-  watcher = watch(initialTargets, { ignoreInitial: true, depth: 1 });
-  let watchTimer: NodeJS.Timeout | undefined;
-  watcher.on("all", () => {
-    if (watchTimer) return;
-    watchTimer = setTimeout(() => { watchTimer = undefined; scan(); }, 1000);
-  });
-  watcher.on("error", (error) => { recordError(error); log("daemon", health.lastError, "error"); });
-  timers.push(setInterval(heartbeat, 5000));
-  timers.push(setInterval(scan, 10000));
-  timers.push(setInterval(() => { void drain(); }, 500));
-  timers.push(setInterval(() => { void refreshProjects(true); }, 60000));
-  log("daemon", `监听 ${projects.length} 个项目，10 秒扫描兜底，5 秒健康心跳`);
-  await stopped;
-  if (watchTimer) clearTimeout(watchTimer);
 }

@@ -24,7 +24,7 @@ export const dashboardHtml = String.raw`<!doctype html>
 </main>
 <script>
 const byId = (id) => document.getElementById(id);
-const names = { codex: 'Codex', antigravity: 'Antigravity' };
+const names = { __proto__: null, codex: 'Codex', antigravity: 'Antigravity' };
 let snapshot = null;
 let refreshing = false;
 const date = (value) => value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '暂无记录';
@@ -48,8 +48,9 @@ function renderEvents(container, events) {
   if (!events.length) { container.append(node('div', 'empty', '暂无匹配的同步记录')); return; }
   for (const event of events) {
     const row = node('div', 'event');
-    const status = { success:'已写入', error:'同步失败', skipped:'内容相同，已跳过', historical:'历史写入记录' }[event.status] || event.status;
-    row.append(node('span', 'event-mark ' + event.status, event.status === 'error' ? '!' : event.status === 'historical' ? '↗' : '✓'));
+    const status = { __proto__: null, success:'已写入', error:'同步失败', skipped:'内容相同，已跳过', historical:'历史写入记录' }[event.status] || event.status;
+    const mark = ['error', 'historical', 'success', 'skipped'].includes(event.status) ? event.status : '';
+    row.append(node('span', 'event-mark ' + mark, event.status === 'error' ? '!' : event.status === 'historical' ? '↗' : '✓'));
     const main = node('div', 'event-main');
     const title = node('div', 'event-title', event.title || event.workspacePath || '会话 ' + (event.sourceSessionId || '').slice(0, 8));
     title.title = event.title || event.workspacePath || '';

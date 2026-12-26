@@ -1,3 +1,4 @@
+import { privateDir, writeFileAtomic, checkPath, regularFile } from "../core/files.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -8,7 +9,10 @@ import { AMUX_HOME, HOME_DIR } from "../core/paths.js";
 const domain = () => `gui/${process.getuid!()}`;
 const labels = { daemon: "com.amux.daemon", dashboard: "com.amux.dashboard" };
 const plistPath = (kind: keyof typeof labels) => path.join(HOME_DIR, "Library", "LaunchAgents", `${labels[kind]}.plist`);
-const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const xml = (value: string) => {
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/.test(value)) throw new Error("Invalid launchd string");
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+};
 
 /** Run installed artifacts independently of the development checkout and its permissions. */
 export function prepareServiceRuntime(cliPath: string): string {
@@ -24,18 +28,30 @@ export function prepareServiceRuntime(cliPath: string): string {
   if (fs.existsSync(nativeAddon)) hash.update(fs.readFileSync(nativeAddon));
   const runtime = path.join(AMUX_HOME, "runtime", hash.digest("hex").slice(0, 16));
   const destination = path.join(runtime, "dist", path.basename(cliPath));
-  if (fs.existsSync(path.join(runtime, "ready"))) return destination;
-  const temporary = `${runtime}-${process.pid}`;
-  fs.mkdirSync(temporary, { recursive: true });
-  fs.cpSync(source, path.join(temporary, "dist"), { recursive: true, dereference: true });
-  fs.cpSync(dependency, path.join(temporary, "node_modules", "better-sqlite3"), { recursive: true, dereference: true });
-  fs.writeFileSync(path.join(temporary, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  fs.writeFileSync(path.join(temporary, "ready"), "ready\n");
-  try { fs.renameSync(temporary, runtime); } catch (error) {
-    if (!fs.existsSync(path.join(runtime, "ready"))) throw error;
-    fs.rmSync(temporary, { recursive: true, force: true });
-  }
+  const ready = path.join(runtime, "ready");
+  const cached = () => {
+    checkPath(AMUX_HOME, ready);
+    if (!fs.lstatSync(ready, { throwIfNoEntry: false })) return false;
+    if (!regularFile(ready, AMUX_HOME) || !regularFile(destination, AMUX_HOME)) throw new Error("Invalid service runtime");
+    return true;
+  };
+  if (cached()) return destination;
+  privateDir(path.dirname(runtime), AMUX_HOME);
+  const temporary = fs.mkdtempSync(runtime + "-");
+  try {
+    fs.cpSync(source, path.join(temporary, "dist"), { recursive: true, dereference: true });
+    fs.cpSync(dependency, path.join(temporary, "node_modules", "better-sqlite3"), { recursive: true, dereference: true });
+    fs.writeFileSync(path.join(temporary, "package.json"), JSON.stringify({ private: true, type: "module" }));
+    fs.writeFileSync(path.join(temporary, "ready"), "ready\n");
+    try { fs.renameSync(temporary, runtime); } catch (error) {
+      if (!cached()) throw error;
+    }
+  } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
   return destination;
+}
+
+function launchctl(args: string[]): void {
+  execFileSync("launchctl", args, { stdio: "pipe", timeout: 10000, maxBuffer: 65536 });
 }
 
 export function serviceInstalled(): boolean {
@@ -45,7 +61,8 @@ export function serviceInstalled(): boolean {
 /** launchd owns restart and login startup. Each service has its own failure domain. */
 export async function installServices(cliPath: string): Promise<void> {
   if (process.platform !== "darwin") throw new Error("后台保活服务目前支持 macOS");
-  fs.mkdirSync(AMUX_HOME, { recursive: true });
+  if (!path.isAbsolute(AMUX_HOME)) throw new Error("AMUX_HOME must be absolute for launchd");
+  privateDir(AMUX_HOME);
   const installedCli = prepareServiceRuntime(cliPath);
   for (const kind of ["daemon", "dashboard"] as const) {
     const label = labels[kind];
@@ -66,14 +83,15 @@ export async function installServices(cliPath: string): Promise<void> {
 <key>StandardErrorPath</key><string>${xml(path.join(AMUX_HOME, `${kind}-service.log`))}</string>
 </dict></plist>\n`;
     const file = plistPath(kind);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, content);
-    try { execFileSync("launchctl", ["bootout", `${domain()}/${label}`], { stdio: "pipe" }); } catch {}
-    execFileSync("launchctl", ["enable", `${domain()}/${label}`]);
+    privateDir(path.dirname(file));
+    checkPath(AMUX_HOME, path.join(AMUX_HOME, `${kind}-service.log`));
+    writeFileAtomic(file, content);
+    try { launchctl(["bootout", `${domain()}/${label}`]); } catch {}
+    launchctl(["enable", `${domain()}/${label}`]);
     // bootout returns before launchd necessarily releases the old service label.
     for (let attempt = 0; attempt < 20; attempt++) {
       try {
-        execFileSync("launchctl", ["bootstrap", domain(), file], { stdio: "pipe" });
+        launchctl(["bootstrap", domain(), file]);
         break;
       } catch (error) {
         if (attempt === 19) throw error;
@@ -85,6 +103,6 @@ export async function installServices(cliPath: string): Promise<void> {
 
 export function stopService(): void {
   if (!serviceInstalled()) return;
-  execFileSync("launchctl", ["disable", `${domain()}/${labels.daemon}`]);
-  try { execFileSync("launchctl", ["bootout", `${domain()}/${labels.daemon}`], { stdio: "pipe" }); } catch {}
+  launchctl(["disable", `${domain()}/${labels.daemon}`]);
+  try { launchctl(["bootout", `${domain()}/${labels.daemon}`]); } catch {}
 }

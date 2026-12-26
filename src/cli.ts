@@ -3,19 +3,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import pc from "picocolors";
-import { resolveWorkspace, HOME_DIR } from "./core/paths.js";
+import { resolveWorkspace, HOME_DIR, AMUX_HOME } from "./core/paths.js";
 import { getHarnesses } from "./harness/registry.js";
 import { label } from "./core/compactor/rules.js";
 import { syncProjects, loadRegistry, REGISTRY_FILE } from "./projects/sync.js";
 import type { Action } from "./projects/reconcile.js";
 import { daemonPid, HEALTH_FILE, LOG_FILE, runDaemon, startDaemonDetached, stopDaemon } from "./daemon/daemon.js";
-import { mirrorLatestSession, reconcileMirrorDuplicates } from "./mirror/index.js";
+import { isBenignEmptyMirrorError, mirrorLatestSession, reconcileMirrorDuplicates } from "./mirror/index.js";
 import { installServices, serviceInstalled, stopService } from "./daemon/service.js";
 import { startDashboard } from "./dashboard/index.js";
 import { getDashboardStatus } from "./dashboard/status.js";
-import { readJson } from "./core/jsonl.js";
+import { singleLine } from "./core/log.js";
+import { regularFile } from "./core/files.js";
+import { readTailLines, readJson } from "./core/jsonl.js";
 
 const short = (p: string) => (p.startsWith(HOME_DIR) ? "~" + p.slice(HOME_DIR.length) : p);
+
+function describeError(e: unknown): string {
+  return singleLine(e instanceof Error ? e.message : String(e)).slice(0, 2000);
+}
+
+function positiveInt(raw: string, max: number, name: string): number {
+  if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > max) throw new Error(`${name}必须是 1 到 ${max} 的整数`);
+  return Number(raw);
+}
 
 const program = new Command();
 program
@@ -48,6 +59,12 @@ program
   .option("--to <agent>", "目标 Agent: codex 或 antigravity（不填则自动识别反向注入）")
   .option("--from <agent>", "源 Agent: codex 或 antigravity")
   .action(async (o) => {
+    if ([o.from, o.to].some((v) => v !== undefined && !["codex", "antigravity"].includes(v))) {
+      throw new Error("Agent 必须为 codex 或 antigravity");
+    }
+    if (o.from && o.from === o.to) throw new Error("源 Agent 和目标 Agent 不能相同");
+    if (o.workspace !== undefined && !o.workspace.trim()) throw new Error("工作区不能为空");
+    if (o.all && o.workspace) throw new Error("--all 与 --workspace 不能同时使用");
     const { listContextProjects } = await import("./core/engine.js");
     if (o.all) {
       console.log(pc.bold(`amux mirror --all`) + pc.dim(` · 正在对本机所有项目执行全量会话克隆...`));
@@ -74,12 +91,15 @@ program
               const targetLabel = res.targetAgent === "codex" ? "Codex" : "Antigravity";
               console.log(`  ${pc.green("✔")} [${p.name}] 成功克隆到 ${targetLabel}「${res.title}」(${res.turnCount} 轮)`);
             }
-          } catch {
-            // Skip roots without valid active sessions
+          } catch (error) {
+            if (isBenignEmptyMirrorError(error)) continue;
+            process.exitCode = 1;
+            console.error(pc.red(`镜像失败: ${describeError(error)}`));
           }
         }
       }
-      console.log(pc.green(`\n✔ 全量镜像完成！共新增/更新 ${successCount} 个会话。`));
+      if (process.exitCode) console.error(pc.yellow(`部分镜像失败，共新增/更新 ${successCount} 个会话。`));
+      else console.log(pc.green(`\n✔ 全量镜像完成！共新增/更新 ${successCount} 个会话。`));
       return;
     }
 
@@ -107,8 +127,8 @@ program
         console.log(`  ${pc.dim("👉 打开 Antigravity 即可在历史列表看到该会话，直接输入继续交流！")}`);
       }
     } catch (e) {
-      console.error(pc.red(`镜像失败: ${(e as Error).message}`));
-      process.exit(1);
+      console.error(pc.red(`镜像失败: ${describeError(e)}`));
+      process.exitCode = 1;
     }
   });
 
@@ -130,11 +150,12 @@ projects
       console.log(pc.yellow(`\n跳过的项目（${res.plan.skipped.length}）：`));
       for (const item of res.plan.skipped) console.log(`  ${item.name}  ${pc.dim(item.reason)}`);
     }
+    if (res.incomplete) { process.exitCode = 1; return; }
     if (res.plan.actions.length) {
       console.log(pc.cyan(`\n待执行变更（${res.plan.actions.length}）：`));
       for (const a of res.plan.actions) console.log(`  ${describeAction(a)}`);
       console.log(pc.dim("\n执行 `amux projects sync --yes` 应用变更"));
-    } else {
+    } else if (!res.plan.skipped.length && !res.plan.heldDeletes.length) {
       console.log(pc.green("\n✔ 两端项目已完全对齐，无需操作。"));
     }
   });
@@ -143,23 +164,30 @@ projects
   .command("sync")
   .description("执行双向同步，把两端的项目对齐到一致")
   .option("-y, --yes", "自动确认执行所有安全变更")
-  .option("--force-delete", "确认执行超过单次安全阈值的批量删除")
+  .option("--force-delete", "确认同步空列表中的删除或超过安全阈值的批量删除")
   .option("--dry-run", "仅预览，不写入任何修改")
   .action(async (o) => {
     const shouldApply = !o.dryRun && !!o.yes;
     const res = await syncProjects({ apply: shouldApply, confirmDeletes: !!o.forceDelete });
     console.log(pc.bold(`项目对齐计划 · 共 ${res.plan.actions.length} 项变更`) + (o.dryRun ? pc.dim(" (预览)") : ""));
     for (const a of res.plan.actions) console.log(`  ${describeAction(a)}`);
+    for (const item of res.plan.skipped) console.log(pc.yellow(`  跳过 ${item.name}  ${item.reason}`));
     if (res.plan.heldDeletes.length) {
       console.log(pc.red(`\n安全保护：以下 ${res.plan.heldDeletes.length} 个删除操作超过单次阈值，已被暂停：`));
       for (const a of res.plan.heldDeletes) console.log(`  ${describeAction(a)}`);
       console.log(pc.yellow("请手动确认无误后执行 `amux projects sync --yes --force-delete` 强制放行。"));
     }
+    if (res.incomplete) {
+      process.exitCode = 1;
+      for (const hint of res.hints) console.error(singleLine(hint));
+      return;
+    }
     if (shouldApply) {
       const failures = res.applied.filter((x) => !x.ok);
       if (failures.length) {
+        process.exitCode = 1;
         console.log(pc.red(`\n✖ 有 ${failures.length} 项变更执行失败（已保留注册表状态等待重试）：`));
-        for (const f of failures) console.log(`  ${describeAction(f.action)} → ${pc.red(f.error ?? "未知错误")}`);
+        for (const f of failures) console.log(`  ${describeAction(f.action)} → ${pc.red(describeError(f.error ?? "未知错误"))}`);
       } else {
         console.log(pc.green(`\n✔ 已成功应用变更，统一注册表已写入 ${short(REGISTRY_FILE)}`));
       }
@@ -183,11 +211,12 @@ daemon
       if (daemonPid()) throw new Error("旧后台进程仍在退出，请稍后重试");
     }
     if (process.platform === "darwin") await installServices(entry);
-    else if (!pid) startDaemonDetached(entry);
+    else startDaemonDetached(entry);
     for (let i = 0; i < 100; i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       const health = readJson<{ pid?: number; heartbeatAt?: string }>(HEALTH_FILE, {});
-      if (daemonPid() === health.pid && Date.now() - Date.parse(health.heartbeatAt ?? "") < 5000) {
+      const age = typeof health?.heartbeatAt === "string" ? Date.now() - Date.parse(health.heartbeatAt) : Infinity;
+      if (health?.pid && daemonPid() === health.pid && age >= -5000 && age < 5000) {
         console.log(pc.green(`✔ amux 后台运行中 (PID: ${health.pid})`));
         console.log(pc.dim(process.platform === "darwin" ? "  已启用登录启动和异常退出自动恢复" : "  已启动后台进程"));
         console.log("  状态页面 http://127.0.0.1:4317");
@@ -216,7 +245,7 @@ daemon
     const labels = { running: "后台心跳正常", degraded: "后台需要检查", stopped: "后台已停止" };
     console.log(`${status.state === "running" ? "●" : "○"} amux ${labels[status.state]}`);
     if (status.pid) console.log(`  PID ${status.pid}`);
-    if (status.health.lastError) console.log(`  最近错误 ${status.health.lastError}`);
+    if (status.health.lastError) console.log(`  最近错误 ${describeError(status.health.lastError)}`);
     console.log("  状态页面 http://127.0.0.1:4317");
     console.log(pc.dim(`  日志 ${short(LOG_FILE)}`));
   });
@@ -226,14 +255,12 @@ daemon
   .description("查看最近运行日志")
   .option("-n, --lines <n>", "显示行数", "30")
   .action((o) => {
-    if (!fs.existsSync(LOG_FILE)) {
+    const count = positiveInt(o.lines, 10000, "行数");
+    if (!regularFile(LOG_FILE, AMUX_HOME)) {
       console.log(pc.dim("暂无日志"));
       return;
     }
-    const content = fs.readFileSync(LOG_FILE, "utf8");
-    const lines = content.trim().split("\n");
-    const count = parseInt(o.lines, 10) || 30;
-    console.log(lines.slice(-count).join("\n"));
+    console.log(readTailLines(LOG_FILE, count).map(singleLine).join("\n"));
   });
 
 daemon
@@ -248,13 +275,22 @@ program.command("dashboard")
   .description("启动本机运行状态页")
   .option("--port <port>", "监听端口", "4317")
   .action(async (options) => {
-    const port = Number(options.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("端口必须是 1 到 65535 的整数");
-    await startDashboard({ port });
+    const port = positiveInt(options.port, 65535, "端口");
+    const server = await startDashboard({ port });
+    const stop = () => {
+      server.close();
+      server.closeAllConnections();
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    server.once("close", () => {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    });
     console.log(`amux 状态页面 http://127.0.0.1:port`.replace(":port", `:${port}`));
   });
 
 program.parseAsync(process.argv).catch((e) => {
-  console.error(pc.red(`amux: ${(e as Error).message}`));
-  process.exit(1);
+  console.error(pc.red(`amux: ${describeError(e)}`));
+  process.exitCode = 1;
 });
