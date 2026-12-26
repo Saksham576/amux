@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-state-tests-'));
+afterAll(() => fs.rmSync(directory, { recursive: true, force: true }));
 afterEach(() => vi.unstubAllEnvs());
 
 it('retains legacy JSON and notices edits from another process', async () => {

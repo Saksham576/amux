@@ -6,9 +6,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 afterEach(() => vi.unstubAllEnvs());
 
-it('builds an isolated native import with visible user items and preserved workspace metadata', async () => {
+it('builds an isolated native import with visible user items and preserved workspace metadata', async ({ onTestFinished }) => {
   vi.resetModules();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-storage-tests-'));
+  onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
   const conversations = path.join(root, 'agy', 'conversations');
   const imports = path.join(root, 'imports');
   fs.mkdirSync(conversations, { recursive: true });

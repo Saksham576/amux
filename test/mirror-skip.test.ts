@@ -76,3 +76,19 @@ it('selects the user conversation even when a child agent was updated more recen
   await mirrorLatestSession({ workspacePath: '/tmp/project', source: 'codex' });
   expect(mocked.extract.mock.calls[0][1]).toBe('source');
 });
+
+it('finds a deleted subdirectory through the original spelling of a linked workspace', async () => {
+  const workspace = path.join(directory, 'workspace');
+  const alias = path.join(directory, 'alias');
+  fs.mkdirSync(workspace);
+  fs.symlinkSync(workspace, alias);
+  const removed = path.join(alias, 'old-worktree');
+  fs.mkdirSync(removed);
+  const db = new Database(mocked.db);
+  db.prepare('UPDATE threads SET cwd = ?').run(removed);
+  db.close();
+  fs.rmdirSync(removed);
+  const { mirrorLatestSession } = await import('../src/mirror/index.js');
+  await mirrorLatestSession({ workspacePath: alias, source: 'codex' });
+  expect(mocked.extract.mock.calls[0][1]).toBe('source');
+});

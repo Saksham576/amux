@@ -164,3 +164,34 @@ describe("launchd service lifecycle", () => {
   });
 
 });
+
+it("removes partial runtime copies on error", async () => {
+  const { prepareServiceRuntime } = await import("../src/daemon/service.js");
+  const copy = vi.spyOn(fs, "cpSync").mockImplementationOnce(() => { throw new Error("copy interrupted"); });
+  try {
+    expect(() => prepareServiceRuntime(cliPath)).toThrow("copy interrupted");
+    expect(fs.readdirSync(path.join(home, ".amux/runtime"))).toEqual([]);
+  } finally { copy.mockRestore(); }
+});
+
+it("rejects invalid XML controls before registering services", async () => {
+  const { installServices } = await import("../src/daemon/service.js");
+  vi.stubEnv("AMUX_AGY_HOME", "invalid\x01");
+  try {
+    await expect(installServices(cliPath)).rejects.toThrow("Invalid launchd");
+    expect(command).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each(["runtime", "ready", "dist", "cli"])("rejects a symlinked cached %s before installing launch agents", async (kind) => {
+  const { prepareServiceRuntime, installServices } = await import("../src/daemon/service.js");
+  const cli = prepareServiceRuntime(cliPath);
+  const dist = path.dirname(cli);
+  const runtime = path.dirname(dist);
+  const original = { runtime, ready: path.join(runtime, "ready"), dist, cli }[kind]!;
+  const moved = path.join(home, "moved");
+  fs.renameSync(original, moved);
+  fs.symlinkSync(moved, original);
+  await expect(installServices(cliPath)).rejects.toThrow(/symbolic link|Invalid service runtime/);
+  expect(command).not.toHaveBeenCalled();
+});

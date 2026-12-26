@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ request: vi.fn(), prepare: vi.fn(), validate: vi.fn(), record: vi.fn() }));
 vi.mock('../src/mirror/antigravity-api.js', () => ({ antigravityRequest: api.request }));
@@ -10,6 +10,7 @@ vi.mock('../src/mirror/project-resolver.js', () => ({ findAntigravityProjectId: 
 vi.mock('../src/mirror/state.js', () => ({ recordMirrorTarget: api.record, sessionFingerprint: () => 'content-hash' }));
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-mirror-tests-'));
+afterAll(() => fs.rmSync(directory, { recursive: true, force: true }));
 const session = { sourceAgent: 'codex' as const, targetAgent: 'antigravity' as const,
   sourceSessionId: 'source', workspacePath: '/tmp/project', title: '原生验收',
   turns: [{ role: 'user' as const, text: '验收短语', timestamp: 1 }, { role: 'assistant' as const, text: '已收到', timestamp: 2 }] };

@@ -263,3 +263,64 @@ describe("daemon supervisor", () => {
     lock.close();
   });
 });
+
+it("holds ownership while a slow mirror drains and cleans up both signal handlers", async () => {
+  addSession("slow");
+  let finish!: () => void;
+  mocks.mirror.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ skipped: true });
+  }));
+  await start();
+  await vi.advanceTimersByTimeAsync(3500);
+  addSession("queued");
+  await vi.advanceTimersByTimeAsync(60000);
+  expect(mocks.mirror).toHaveBeenCalledTimes(1);
+  expect(mocks.projects).toHaveBeenCalledTimes(1);
+  watcher.emit("all");
+  process.emit("SIGTERM");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fs.existsSync(path.join(home, "daemon.pid"))).toBe(true);
+  finish();
+  await running;
+  running = undefined;
+  expect(process.listeners("SIGTERM")).toEqual(initialSignals.term);
+  expect(process.listeners("SIGINT")).toEqual(initialSignals.int);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("releases the lock and handlers after a watcher startup failure", async () => {
+  mocks.watch.mockImplementationOnce(() => { throw new Error("watch failure"); });
+  const daemon = await import("../src/daemon/daemon.js");
+  await expect(daemon.runDaemon()).rejects.toThrow("watch failure");
+  expect(fs.existsSync(daemon.PID_FILE)).toBe(false);
+  expect(process.listeners("SIGTERM")).toEqual(initialSignals.term);
+  await start();
+  expect(fs.existsSync(daemon.PID_FILE)).toBe(true);
+});
+
+it("survives heartbeat and event write failures and rejected watcher close", async () => {
+  fs.mkdirSync(path.join(home, "daemon-health.json"));
+  fs.mkdirSync(path.join(home, "mirror-events.jsonl"));
+  watcher.close.mockRejectedValueOnce(new Error("watcher"));
+  addSession("active");
+  await start();
+  await vi.advanceTimersByTimeAsync(40000);
+  expect(mocks.mirror).toHaveBeenCalledTimes(1);
+});
+
+it("rejects nondecimal and out-of-range PID files before probing a process", async () => {
+  const { daemonPid, PID_FILE } = await import("../src/daemon/daemon.js");
+  for (const value of ["1e2", "0x10", "0", "-1", "4294967297"]) {
+    fs.writeFileSync(PID_FILE, value);
+    expect(daemonPid()).toBeNull();
+  }
+  expect(mocks.command).not.toHaveBeenCalled();
+});
+
+it("requests an untruncated daemon command line in a narrow terminal", async () => {
+  const { daemonPid, PID_FILE } = await import("../src/daemon/pid.js");
+  fs.writeFileSync(PID_FILE, String(process.pid));
+  const long = "node /home/" + "x".repeat(100) + "/.amux/runtime/abc/dist/cli.js daemon run --quiet";
+  mocks.command.mockImplementation((tool, args) => tool === "ps" && args.includes("-ww") ? long : long.slice(0, 40));
+  expect(daemonPid()).toBe(process.pid);
+});
