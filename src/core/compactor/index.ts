@@ -40,11 +40,9 @@ ${JSON.stringify({ currentObjective: draft.currentObjective, decisions: draft.de
 ${transcriptDigest(turns, draft.triedAndFailed.map((p) => `- ${p.attempt} → ${p.reason}`))}`.slice(0, 24000);
 
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 25000);
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
-      signal: ctrl.signal,
+      signal: AbortSignal.timeout(25000),
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify({
         model,
@@ -53,8 +51,7 @@ ${transcriptDigest(turns, draft.triedAndFailed.map((p) => `- ${p.attempt} → ${
         messages: [{ role: "user", content: prompt }],
       }),
     });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+    if (!res.ok) { await res.body?.cancel(); throw new Error(`HTTP ${res.status}`); }
     const body: any = await res.json();
     const out = JSON.parse(body.choices?.[0]?.message?.content ?? "{}");
     const now = new Date().toISOString();
@@ -75,7 +72,7 @@ ${transcriptDigest(turns, draft.triedAndFailed.map((p) => `- ${p.attempt} → ${
               .map((p: any) => ({ attempt: p.attempt, reason: String(p.reason ?? ""), source: lastAgent, ts: now })),
           ].slice(0, 10)
         : draft.triedAndFailed,
-      activeFiles: draft.activeFiles.map((f) => ({ ...f, intent: out.fileIntents?.[f.path] ?? f.intent })),
+      activeFiles: draft.activeFiles.map((f) => ({ ...f, intent: typeof out.fileIntents?.[f.path] === "string" ? out.fileIntents[f.path] : f.intent })),
       compactor: "llm",
     };
   } catch (e) {

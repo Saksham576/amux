@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
 import { AMUX_HOME } from "./paths.js";
-import { readJson, writeJson } from "./jsonl.js";
+import { isRecord, writeJson, regularFile } from "./files.js";
+import { readJson } from "./jsonl.js";
 
 export interface AmuxConfig {
   projects: {
@@ -29,13 +31,34 @@ export const DEFAULT_CONFIG: AmuxConfig = {
 
 export const CONFIG_FILE = path.join(AMUX_HOME, "config.json");
 
-export function loadConfig(): AmuxConfig {
-  const raw = readJson<Partial<AmuxConfig>>(CONFIG_FILE, {});
+export function loadConfig(forProjectWrite = false): AmuxConfig {
+  const parsed = regularFile(CONFIG_FILE, AMUX_HOME) ? readJson<unknown>(CONFIG_FILE, null) : null;
+  const raw = isRecord(parsed) ? parsed : {};
+  const p = isRecord(raw.projects) ? raw.projects : {};
+  const c = isRecord(raw.context) ? raw.context : {};
+  // Never silently enable deletes or lose the exclusion list on a damaged config.
+  if (forProjectWrite && fs.lstatSync(CONFIG_FILE, { throwIfNoEntry: false }) && (!isRecord(parsed) ||
+      (raw.projects !== undefined && !isRecord(raw.projects)) ||
+      (p.exclude !== undefined && (!Array.isArray(p.exclude) || !p.exclude.every((x) => typeof x === "string" && x.trim()))) ||
+      (p.propagateDeletes !== undefined && typeof p.propagateDeletes !== "boolean") ||
+      (p.maxAutoDeletes !== undefined && (typeof p.maxAutoDeletes !== "number" || !Number.isSafeInteger(p.maxAutoDeletes) || p.maxAutoDeletes < 0)))) {
+    throw new Error("Invalid project sync configuration");
+  }
+  const { projects, context } = DEFAULT_CONFIG;
+  const integer = (v: unknown, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max ? v : fallback;
   return {
-    ...DEFAULT_CONFIG,
-    ...raw,
-    projects: { ...DEFAULT_CONFIG.projects, ...(raw.projects ?? {}) },
-    context: { ...DEFAULT_CONFIG.context, ...(raw.context ?? {}) },
+    projects: {
+      exclude: Array.isArray(p.exclude) ? p.exclude.filter((x): x is string => typeof x === "string" && !!x.trim()) : [],
+      propagateDeletes: typeof p.propagateDeletes === "boolean" ? p.propagateDeletes : projects.propagateDeletes,
+      maxAutoDeletes: integer(p.maxAutoDeletes, projects.maxAutoDeletes),
+    },
+    context: {
+      backfillDays: integer(c.backfillDays, context.backfillDays),
+      debounceMs: integer(c.debounceMs, context.debounceMs, 0, 2 ** 31 - 1),
+      windowEvents: integer(c.windowEvents, context.windowEvents, 1),
+    },
+    ...(typeof raw.codexBin === "string" && raw.codexBin.trim() && !raw.codexBin.includes("\0") ? { codexBin: raw.codexBin } : {}),
   };
 }
 

@@ -1,10 +1,10 @@
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { FileOp, NormalizedEvent } from "../../core/types.js";
 import { parseJsonLine } from "../../core/jsonl.js";
 import { tailLines, truncate } from "../../core/text.js";
 
-const ITEM_RE = /"item":\{"type":"(UserMessage|AgentMessage|CommandExecution|FileChange)"/;
-const LEGACY_RE = /"type":"(user_message|agent_message|exec_command_end|patch_apply_end)"/;
+const stringValue = (s: unknown) => typeof s === "string" ? s : "";
 
 const LIMITS = { user: 4000, agent: 3000, output: 1200 };
 
@@ -30,14 +30,14 @@ function shellCommand(cmd: unknown): string {
   if (Array.isArray(cmd)) {
     const i = cmd.findIndex((x) => x === "-lc" || x === "-c");
     if (i >= 0 && typeof cmd[i + 1] === "string") return cmd[i + 1];
-    return cmd.join(" ");
+    return cmd.filter((part) => typeof part === "string").join(" ");
   }
   return typeof cmd === "string" ? cmd : "";
 }
 
 function cwdPath(cwd: unknown, fallback?: string): string | undefined {
   if (typeof cwd !== "string") return fallback;
-  return cwd.startsWith("file://") ? decodeURIComponent(cwd.replace(/^file:\/\//, "")) : cwd;
+  try { return cwd.startsWith("file://") ? fileURLToPath(cwd) : cwd; } catch { return fallback; }
 }
 
 const changeOp = (t: unknown): FileOp => (t === "add" ? "create" : t === "delete" ? "delete" : "edit");
@@ -65,7 +65,7 @@ export function parseCodexItems(
   const out: NormalizedEvent[] = [];
   for (const row of rows) {
     const it = parseJsonLine<any>(row.item_json);
-    if (!it) continue;
+    if (!it || typeof it.id !== "string" || !Number.isFinite(row.created_at_ms) || Math.abs(row.created_at_ms) > 8.64e15) continue;
     const ts = new Date(row.created_at_ms).toISOString();
     const base = { agent: "codex" as const, sessionId: ctx.sessionId, sessionTitle: ctx.sessionTitle, ts };
     const id = `codex:${ctx.sessionId}:${it.id}`;
@@ -82,7 +82,7 @@ export function parseCodexItems(
       }
       case "commandExecution": {
         if (it.status !== "completed" && it.status !== "failed") break; // still running; picked up when updated
-        const command = unwrapShell(String(it.command ?? ""));
+        const command = unwrapShell(stringValue(it.command));
         const cwd = typeof it.cwd === "string" ? it.cwd : ctx.cwd;
         const exitCode = typeof it.exitCode === "number" ? it.exitCode : undefined;
         const failed = it.status === "failed" || (exitCode !== undefined && exitCode !== 0);
@@ -98,7 +98,7 @@ export function parseCodexItems(
           command: truncate(command, 600),
           exitCode,
           failed,
-          text: failed ? tailLines(String(it.aggregatedOutput ?? ""), 30).slice(-LIMITS.output) : "",
+          text: failed ? tailLines(stringValue(it.aggregatedOutput), 30).slice(-LIMITS.output) : "",
           files: files.length ? files : undefined,
         });
         break;
@@ -128,19 +128,17 @@ export function parseCodexLines(
 ): NormalizedEvent[] {
   const out: NormalizedEvent[] = [];
   for (const line of lines) {
-    const isItem = ITEM_RE.test(line);
-    const isLegacy = !isItem && LEGACY_RE.test(line) && line.includes('"event_msg"');
-    if (!isItem && !isLegacy) continue;
+    if (!line.includes('"event_msg"')) continue;
     const o = parseJsonLine<any>(line);
     if (!o || o.type !== "event_msg") continue;
     const p = o.payload ?? {};
-    const ts: string = o.timestamp ?? new Date().toISOString();
+    const ts: string = typeof o.timestamp === "string" ? o.timestamp : new Date().toISOString();
     const base = { agent: "codex" as const, sessionId: ctx.sessionId, sessionTitle: ctx.sessionTitle, ts };
-    const ord = o.ordinal ?? `${ts}`;
+    const ord = typeof o.ordinal === "number" || typeof o.ordinal === "string" ? o.ordinal : ts;
 
-    if (isItem && p.type === "item_completed") {
+    if (p.type === "item_completed") {
       const it = p.item ?? {};
-      const id = `codex:${ctx.sessionId}:${it.id ?? ord}`;
+      const id = `codex:${ctx.sessionId}:${stringValue(it.id) || ord}`;
       switch (it.type) {
         case "UserMessage": {
           const text = cleanCodexUserText(textOf(it.content));
@@ -170,7 +168,7 @@ export function parseCodexLines(
             command: truncate(command, 600),
             exitCode,
             failed,
-            text: failed ? tailLines(String(it.aggregated_output ?? ""), 30).slice(-LIMITS.output) : "",
+            text: failed ? tailLines(stringValue(it.aggregated_output), 30).slice(-LIMITS.output) : "",
             files: files.length ? files : undefined,
           });
           break;
@@ -187,7 +185,8 @@ export function parseCodexLines(
     }
 
     // ---- legacy rollout format ----
-    const id = `codex:${ctx.sessionId}:${p.type}:${ord}:${p.call_id ?? ""}`;
+    if (typeof p.type !== "string") continue;
+    const id = `codex:${ctx.sessionId}:${p.type}:${ord}:${stringValue(p.call_id)}`;
     if (p.type === "user_message" && typeof p.message === "string") {
       const text = cleanCodexUserText(p.message);
       if (text) out.push({ ...base, id, kind: "user_message", text: truncate(text, LIMITS.user) });
@@ -196,7 +195,7 @@ export function parseCodexLines(
     } else if (p.type === "exec_command_end") {
       const exitCode = typeof p.exit_code === "number" ? p.exit_code : undefined;
       const failed = exitCode !== undefined && exitCode !== 0;
-      const outText = String(p.aggregated_output ?? `${p.stdout ?? ""}\n${p.stderr ?? ""}`);
+      const outText = stringValue(p.aggregated_output) || `${stringValue(p.stdout)}\n${stringValue(p.stderr)}`;
       out.push({
         ...base,
         id,

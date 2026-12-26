@@ -25,6 +25,8 @@ export interface ReconcileOptions {
   maxAutoDeletes: number;
   /** Harnesses whose project list could not be read reliably (no deletions inferred). */
   unreliable?: string[];
+  /** Known native projects with no local roots, keyed by harness:id. */
+  skipped?: ReadonlySet<string>;
   /** Skip the maxAutoDeletes guard (user confirmed). */
   confirmDeletes?: boolean;
   /** Override for tests. */
@@ -68,6 +70,7 @@ export function reconcile(
   const existsFn = opts.exists ?? fsExists;
   const registry: UnifiedProject[] = structuredClone(registryIn);
   const plan: Plan = { registry, actions: [], heldDeletes: [], removed: [], skipped: [] };
+  const deferred = new Set<UnifiedProject>();
   const byId = new Map<string, HarnessProject>();
   for (const h of opts.harnesses) for (const p of current[h] ?? []) byId.set(`${h}:${p.id}`, p);
   const assigned = new Set<string>();
@@ -75,13 +78,31 @@ export function reconcile(
   // ---- 1. existing links ----
   const deletions: { entry: UnifiedProject; gone: string[] }[] = [];
   for (const e of registry) {
+    // Preserve links and the merge base only for entries whose peers are uncertain.
+    const unavailable = Object.entries(e.ids).find(([h, id]) =>
+      opts.unreliable?.includes(h) || opts.skipped?.has(`${h}:${id}`));
+    if (unavailable) {
+      deferred.add(e);
+      for (const [h, id] of Object.entries(e.ids)) assigned.add(`${h}:${id}`);
+      for (const a of e.aliases ?? []) assigned.add(`${a.harness}:${a.id}`);
+      plan.skipped.push({ key: e.key, name: e.name, harness: unavailable[0], reason: "对端项目列表为空或没有本地根目录，保留原有同步关系" });
+      continue;
+    }
     const gone: string[] = [];
     for (const [h, id] of Object.entries(e.ids)) {
       if (!opts.harnesses.includes(h)) continue;
       if (byId.has(`${h}:${id}`)) assigned.add(`${h}:${id}`);
-      else gone.push(h);
+      else {
+        const replacement = current[h]?.find((p) => sameSet(p.roots, e.roots) &&
+          !assigned.has(`${h}:${p.id}`) && !registry.some((other) => other.ids[h] === p.id));
+        if (replacement) {
+          e.ids[h] = replacement.id;
+          assigned.add(`${h}:${replacement.id}`);
+        } else gone.push(h);
+      }
     }
     e.aliases = (e.aliases ?? []).filter((a) => {
+      if (e.ids[a.harness] === a.id) return false;
       const ok = byId.has(`${a.harness}:${a.id}`);
       if (ok) assigned.add(`${a.harness}:${a.id}`);
       return ok;
@@ -92,11 +113,17 @@ export function reconcile(
   // ---- delete detection ----
   const deleteActions: Action[] = [];
   for (const { entry, gone } of deletions) {
-    const reliableGone = gone.filter((h) => !(opts.unreliable ?? []).includes(h));
-    for (const h of gone) if (!reliableGone.includes(h)) assigned.add(`${h}:${entry.ids[h]}`); // keep link, can't tell
-    if (!reliableGone.length) continue;
-    const wasSynced = reliableGone.every((h) => entry.lastSynced?.ids?.[h] === entry.ids[h]);
+    const wasSynced = gone.every((h) => entry.lastSynced?.ids?.[h] === entry.ids[h]);
     const survivors = Object.entries(entry.ids).filter(([h, id]) => byId.has(`${h}:${id}`));
+    const excluded = isExcluded(entry.name, entry.roots, opts.exclude) || survivors.some(([h, id]) => {
+      const p = byId.get(`${h}:${id}`)!;
+      return isExcluded(p.name, p.roots, opts.exclude);
+    });
+    if (excluded) {
+      entry.excluded = true;
+      plan.skipped.push({ key: entry.key, name: entry.name, reason: "在 projects.exclude 中" });
+      continue;
+    }
     if (opts.propagateDeletes && wasSynced && !entry.excluded) {
       for (const [h, id] of survivors)
         deleteActions.push({
@@ -105,17 +132,18 @@ export function reconcile(
           key: entry.key,
           id,
           name: byId.get(`${h}:${id}`)!.name,
-          reason: `在 ${reliableGone.join("/")} 中已被删除`,
+          reason: `在 ${gone.join("/")} 中已被删除`,
         });
       for (const a of entry.aliases ?? []) assigned.add(`${a.harness}:${a.id}`);
-      for (const h of reliableGone) delete entry.ids[h];
-      (entry as any).__deleting = true;
+      for (const h of gone) delete entry.ids[h];
+      if (survivors.length) (entry as any).__deleting = true;
+      else if (!Object.keys(entry.ids).length) (entry as any).__drop = true;
     } else {
-      for (const h of reliableGone) delete entry.ids[h];
-      if (entry.lastSynced) for (const h of reliableGone) delete entry.lastSynced.ids[h];
+      for (const h of gone) delete entry.ids[h];
+      if (entry.lastSynced) for (const h of gone) delete entry.lastSynced.ids[h];
       // remember the opt-out so the project is not re-created on that side
-      entry.detached = union(entry.detached ?? [], reliableGone);
-      plan.skipped.push({ key: entry.key, name: entry.name, reason: `已在 ${reliableGone.join("/")} 删除，解除该侧同步` });
+      entry.detached = union(entry.detached ?? [], gone);
+      plan.skipped.push({ key: entry.key, name: entry.name, reason: `已在 ${gone.join("/")} 删除，解除该侧同步` });
     }
   }
 
@@ -127,7 +155,7 @@ export function reconcile(
   const cands: Cand[] = [];
   for (const p of unassigned())
     for (const e of registry) {
-      if ((e as any).__deleting || e.ids[p.harness]) continue;
+      if (deferred.has(e) || (e as any).__deleting || e.ids[p.harness]) continue;
       const ov = overlap(p.roots, e.roots);
       if (ov) cands.push({ p, e, ov, nameEq: p.name === e.name });
     }
@@ -197,8 +225,9 @@ export function reconcile(
   // ---- 5. merge & create ----
   const now = new Date().toISOString();
   for (const e of registry) {
-    if ((e as any).__deleting) continue;
+    if (deferred.has(e) || (e as any).__deleting || (e as any).__drop) continue;
     const present = Object.entries(e.ids).filter(([h, id]) => byId.has(`${h}:${id}`));
+    if (!present.length && Object.keys(e.ids).length) continue;
     if (!present.length) {
       plan.removed.push({ key: e.key, name: e.name, reason: "所有工具中都已不存在" });
       (e as any).__drop = true;
@@ -225,6 +254,12 @@ export function reconcile(
         .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
       if (changedName.length) targetName = changedName[0].name;
     }
+    // Do not advance the base for a change that cannot safely reach its peer.
+    if (projs.some((p) => !sameSet(p.roots, targetRoots) &&
+        (!targetRoots.length || targetRoots.some((r) => isDangerousRoot(r) || (!p.roots.includes(r) && !existsFn(r)))))) {
+      plan.skipped.push({ key: e.key, name: e.name, reason: "根目录不可用或过宽，暂停更新" });
+      continue;
+    }
     e.roots = targetRoots;
     if (targetName) e.name = targetName;
     else e.name = projs[0].name;
@@ -232,8 +267,7 @@ export function reconcile(
     for (const p of projs) {
       const upd: { name?: string; roots?: string[] } = {};
       if (targetName && p.name !== targetName) upd.name = targetName;
-      if (!sameSet(p.roots, targetRoots)) upd.roots = targetRoots.filter((r) => existsFn(r) || p.roots.includes(r));
-      if (upd.roots && sameSet(upd.roots, p.roots)) delete upd.roots;
+      if (!sameSet(p.roots, targetRoots)) upd.roots = targetRoots;
       if (upd.name || upd.roots) plan.actions.push({ type: "update", harness: p.harness, key: e.key, id: p.id, ...upd });
     }
 

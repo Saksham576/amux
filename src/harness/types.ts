@@ -23,7 +23,8 @@ export interface ProjectInput {
 
 /** Read/write access to a harness' native project list. */
 export interface ProjectStore {
-  list(): Promise<HarnessProject[]>;
+  /** Report non-local IDs separately so a skipped project cannot be mistaken for a deletion. */
+  list(onSkipped?: (id: string) => void): Promise<HarnessProject[]>;
   create(p: ProjectInput): Promise<HarnessProject>;
   update(id: string, p: Partial<ProjectInput>): Promise<void>;
   delete(id: string): Promise<void>;

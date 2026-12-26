@@ -5,11 +5,11 @@ import { findProjectForPath, routeSessions } from "./router.js";
 import { ProjectStore } from "./store.js";
 import { compact } from "./compactor/index.js";
 import { loadConfig } from "./config.js";
-import { exists, normRoot, rootDisplayLabels } from "./paths.js";
+import { validRoot, exists, normRoot, rootDisplayLabels } from "./paths.js";
 import { getHarness, getHarnesses } from "../harness/registry.js";
-import { gitSnapshot, ensureGitExclude, type GitSnapshot } from "../collectors/git.js";
+import { gitSnapshot, type GitSnapshot } from "../collectors/git.js";
 import { loadRegistry, syncProjects } from "../projects/sync.js";
-import { projectKey } from "../projects/reconcile.js";
+import { projectKey, reconcile } from "../projects/reconcile.js";
 
 export interface ContextSyncResult {
   project: ContextProject;
@@ -32,7 +32,14 @@ export async function listContextProjects(extraWorkspaces: string[] = []): Promi
   let entries = reg.projects;
   if (!reg.initialized || !entries.length) {
     try {
-      entries = (await syncProjects({ apply: false })).plan.registry;
+      const preview = await syncProjects({ apply: false });
+      // A failed peer blocks writes, but the other adapters still provide usable context.
+      entries = preview.incomplete
+        ? reconcile(preview.current, [], {
+          ...loadConfig().projects,
+          harnesses: Object.keys(preview.current).filter((h) => preview.current[h].length),
+        }).registry
+        : preview.plan.registry;
     } catch {
       entries = [];
     }
@@ -44,7 +51,7 @@ export async function listContextProjects(extraWorkspaces: string[] = []): Promi
   for (const ws of extraWorkspaces) {
     const n = normRoot(ws);
     const hit = projects.find((p) => p.roots.includes(n));
-    if (!hit) projects.push({ key: projectKey([n]), name: path.basename(n), roots: [n] });
+    if (!hit && !findProjectForPath(n, projects)) projects.push({ key: projectKey([n]), name: path.basename(n), roots: [n] });
   }
   return projects;
 }
@@ -81,6 +88,7 @@ export async function syncProjectContext(
   sessions: SessionRef[],
   opts: { dryRun?: boolean; onProgress?: (done: number, total: number) => void } = {},
 ): Promise<ContextSyncResult> {
+  if (!validRoot(project.roots[0])) throw new Error("Invalid project root");
   const cfg = loadConfig();
   const store = new ProjectStore(project.roots[0]);
   const cursors = opts.dryRun ? {} : store.loadCursors();
@@ -96,7 +104,9 @@ export async function syncProjectContext(
     const ck = `${s.harness}:${s.id}`;
     let cursor = cursors[ck] ?? { offset: 0 };
     for (let guard = 0; guard < 10000; guard++) {
+      const previous = JSON.stringify(cursor);
       const r = h.collect(s, cursor);
+      if (r.more && JSON.stringify(r.cursor) === previous) throw new Error(`Collection stalled for ${ck}`);
       cursor = r.cursor;
       const evs = r.events.map(normTs);
       const fresh = opts.dryRun ? evs : store.appendEvents(evs);
@@ -106,6 +116,7 @@ export async function syncProjectContext(
         if (e.kind === "user_message") newTurns[e.agent] = (newTurns[e.agent] ?? 0) + 1;
       }
       if (!r.more) break;
+      if (guard === 9999) throw new Error(`Collection limit reached for ${ck}`);
     }
     cursors[ck] = cursor;
     opts.onProgress?.(++done, ordered.length);

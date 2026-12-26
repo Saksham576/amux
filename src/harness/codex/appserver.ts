@@ -33,45 +33,72 @@ export class CodexAppServerClient {
 
   constructor(private bin: string = findCodexBin()) {}
 
+  private starting?: Promise<void>;
+  private stopping?: Promise<void>;
+
   async start(): Promise<void> {
+    if (this.stopping) await this.stopping;
+    if (this.starting) return this.starting;
     if (this.proc) return;
-    // Mirror imports and project updates can initialize under launchd without a login-shell snapshot.
+    this.starting = this.initialize();
+    try { await this.starting; } finally { this.starting = undefined; }
+  }
+
+  private async initialize(): Promise<void> {
     const proc = spawn(this.bin, ["app-server", "--disable", "shell_snapshot"], {
       env: { ...process.env, CODEX_HOME },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = proc;
+    this.buf = this.stderr = "";
+    const fail = (error: Error) => {
+      if (this.proc !== proc) return;
+      this.rejectPending(error);
+      void this.stop();
+    };
     proc.stdout.setEncoding("utf8");
-    proc.stdout.on("data", (d: string) => this.onData(d));
+    proc.stdout.on("data", (chunk: string) => {
+      if (this.proc !== proc) return;
+      try { this.onData(chunk); } catch { fail(new Error("Invalid codex app-server response")); }
+    });
     proc.stderr.on("data", (d: Buffer) => {
-      this.stderr = (this.stderr + d.toString()).slice(-4000);
+      if (this.proc === proc) this.stderr = (this.stderr + d.toString()).slice(-4000);
     });
-    proc.on("exit", (code) => {
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.reject(new Error(`codex app-server exited (${code}): ${this.stderr.trim().slice(-500)}`));
-      }
-      this.pending.clear();
+    for (const stream of [proc.stdin, proc.stdout, proc.stderr]) stream.on("error", fail);
+    proc.on("error", fail);
+    proc.once("exit", (code) => {
+      if (this.proc !== proc) return;
       this.proc = null;
+      this.rejectPending(new Error(`codex app-server exited (${code}): ${this.stderr.trim().slice(-500)}`));
     });
-    proc.on("error", (e) => {
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.reject(e);
-      }
-      this.pending.clear();
-    });
-    await this.request("initialize", {
-      clientInfo: { name: "amux", title: "amux (Agent Multiplexer)", version: "0.1.0" },
-      capabilities: { experimentalApi: true },
-    });
-    this.notify("initialized");
+    try {
+      await this.request("initialize", {
+        clientInfo: { name: "amux", title: "amux (Agent Multiplexer)", version: "0.1.0" },
+        capabilities: { experimentalApi: true },
+      });
+      if (this.proc !== proc) throw new Error("codex app-server stopped during initialization");
+      this.notify("initialized");
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+  }
+
+  private rejectPending(error: Error): void {
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(error);
+    }
+    this.pending.clear();
+    this.buf = "";
   }
 
   private onData(chunk: string): void {
+    const maxLine = 16 * 1024 * 1024;
     this.buf += chunk;
     let nl: number;
     while ((nl = this.buf.indexOf("\n")) >= 0) {
+      if (nl > maxLine) throw new Error("Oversized response");
       const line = this.buf.slice(0, nl).trim();
       this.buf = this.buf.slice(nl + 1);
       if (!line) continue;
@@ -81,14 +108,15 @@ export class CodexAppServerClient {
       } catch {
         continue;
       }
-      if (typeof msg.id === "number" && this.pending.has(msg.id) && ("result" in msg || "error" in msg)) {
+      if (typeof msg?.id === "number" && this.pending.has(msg.id) && ("result" in msg || "error" in msg)) {
         const p = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
         clearTimeout(p.timer);
-        if (msg.error) p.reject(new Error(`codex ${msg.error.code ?? ""}: ${msg.error.message ?? JSON.stringify(msg.error)}`));
+        if (msg.error) p.reject(new Error(`codex ${typeof msg.error.code === "number" ? msg.error.code : ""}: ${typeof msg.error.message === "string" ? msg.error.message.slice(0, 1000) : "RPC failed"}`));
         else p.resolve(msg.result);
       }
     }
+    if (this.buf.length > maxLine) throw new Error("Oversized response");
   }
 
   private notify(method: string, params?: unknown): void {
@@ -97,32 +125,51 @@ export class CodexAppServerClient {
 
   request<T = any>(method: string, params: unknown, timeoutMs = 15000): Promise<T> {
     if (!this.proc) return Promise.reject(new Error("codex app-server not started"));
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) return Promise.reject(new Error("Invalid request timeout"));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      const line = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`codex app-server timeout on ${method}`));
+        void this.stop();
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.proc!.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      try { this.proc!.stdin.write(line); }
+      catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+        void this.stop();
+      }
     });
   }
 
   async stop(): Promise<void> {
-    if (!this.proc) return;
-    const p = this.proc;
+    if (this.stopping) return this.stopping;
+    const proc = this.proc;
+    if (!proc) return;
     this.proc = null;
-    p.stdin.end();
-    await new Promise<void>((r) => {
-      const t = setTimeout(() => {
-        p.kill("SIGTERM");
-        r();
+    this.rejectPending(new Error("codex app-server stopped"));
+    this.stopping = new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        proc.off("exit", done);
+        proc.off("close", done);
+        proc.stdin.destroy();
+        proc.stdout.destroy();
+        proc.stderr.destroy();
+        resolve();
+      };
+      let timer = setTimeout(() => {
+        timer = setTimeout(() => { proc.kill("SIGKILL"); done(); }, 500);
+        proc.kill("SIGTERM");
       }, 1500);
-      p.on("exit", () => {
-        clearTimeout(t);
-        r();
-      });
+      proc.once("exit", done);
+      proc.once("close", done);
+      proc.stdin.end();
     });
+    try { await this.stopping; } finally { this.stopping = undefined; }
   }
 }
 
@@ -143,11 +190,15 @@ export async function listAllProjects(client: CodexAppServerClient): Promise<Cod
       limit: 100,
       cursor,
     });
+    if (!Array.isArray(res?.data) || (res.nextCursor != null && typeof res.nextCursor !== "string")) {
+      throw new Error("Invalid Codex project page");
+    }
     out.push(...res.data);
-    if (!res.nextCursor) break;
+    if (!res.nextCursor) return out;
+    if (res.nextCursor === cursor) throw new Error("Codex project pagination stalled");
     cursor = res.nextCursor;
   }
-  return out;
+  throw new Error("Codex project list incomplete");
 }
 
 export function codexStateDb(): string {

@@ -1,24 +1,24 @@
 import fs from "node:fs";
+import { privateDir, regularFile, storageRoot } from "./files.js";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const home = os.homedir();
 
-export const AMUX_HOME = process.env.AMUX_HOME ?? path.join(home, ".amux");
-export const CODEX_HOME = process.env.CODEX_HOME ?? path.join(home, ".codex");
-export const AGY_HOME = process.env.AMUX_AGY_HOME ?? path.join(home, ".gemini", "antigravity");
+export const AMUX_HOME = storageRoot(process.env.AMUX_HOME || path.join(home, ".amux"));
+export const CODEX_HOME = storageRoot(process.env.CODEX_HOME || path.join(home, ".codex"));
+export const AGY_HOME = storageRoot(process.env.AMUX_AGY_HOME || path.join(home, ".gemini", "antigravity"));
 export const AGY_SUMMARIES_DB = path.join(AGY_HOME, "conversation_summaries.db");
 export const ANTIGRAVITY_APP_DATA = AGY_HOME;
 export const ANTIGRAVITY_SUMMARIES_DB = AGY_SUMMARIES_DB;
-export const AGY_PROJECTS_DIR =
-  process.env.AMUX_AGY_PROJECTS_DIR ?? path.join(home, ".gemini", "config", "projects");
+export const AGY_PROJECTS_DIR = storageRoot(process.env.AMUX_AGY_PROJECTS_DIR || path.join(home, ".gemini", "config", "projects"));
 export const AGY_MCP_CONFIG =
   process.env.AMUX_AGY_MCP_CONFIG ?? path.join(home, ".gemini", "config", "mcp_config.json");
 export const AGY_GLOBAL_RULES = process.env.AMUX_AGY_GLOBAL_RULES ?? path.join(home, ".gemini", "GEMINI.md");
 export const CODEX_GLOBAL_RULES = process.env.AMUX_CODEX_GLOBAL_RULES ?? path.join(CODEX_HOME, "AGENTS.md");
 
-export const HOME_DIR = home;
+export const HOME_DIR = normRoot(home);
 
 /** Normalize a path or file:// URI into a canonical absolute path (realpath when it exists, NFC, no trailing slash). */
 export function normRoot(input: string): string {
@@ -27,10 +27,10 @@ export function normRoot(input: string): string {
     try {
       p = fileURLToPath(p);
     } catch {
-      p = decodeURIComponent(p.replace(/^file:\/\//, ""));
+      p = p.replace(/^file:\/\//, "");
     }
   }
-  if (p.startsWith("~")) p = path.join(home, p.slice(1));
+  if (p === "~" || p.startsWith("~/")) p = path.join(home, p.slice(1));
   p = path.resolve(p);
   try {
     p = fs.realpathSync.native(p);
@@ -38,15 +38,23 @@ export function normRoot(input: string): string {
     /* keep as-is when it does not exist */
   }
   p = p.normalize("NFC");
-  if (p.length > 1 && p.endsWith(path.sep)) p = p.slice(0, -1);
+  if (p.length > path.parse(p).root.length && p.endsWith(path.sep)) p = p.slice(0, -1);
   return p;
+}
+
+/** Accept local absolute paths and well-formed local file URIs from harness data. */
+export function validRoot(input: unknown): input is string {
+  if (typeof input !== "string" || input.includes("\0")) return false;
+  if (path.isAbsolute(input.trim())) return true;
+  if (!input.startsWith("file://")) return false;
+  try { return !fileURLToPath(input).includes("\0"); } catch { return false; }
 }
 
 /** True when `child` equals `parent` or is inside it. */
 export function isWithin(child: string, parent: string): boolean {
-  if (child === parent) return true;
+  if (!child || !parent) return false;
   const rel = path.relative(parent, child);
-  return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
 /** Concise, unique display labels for distinct roots, in root order. */
@@ -82,7 +90,7 @@ export function relToRoots(p: string, roots: string[], labels = rootDisplayLabel
       return roots.length > 1 ? path.join(labels.get(r) ?? path.basename(r), rel) : rel || ".";
     }
   }
-  return n.startsWith(home) ? "~" + n.slice(home.length) : n;
+  return isWithin(n, home) ? "~" + n.slice(home.length) : n;
 }
 
 export function exists(p: string): boolean {
@@ -95,7 +103,7 @@ export function exists(p: string): boolean {
 }
 
 export function ensureDir(p: string): void {
-  fs.mkdirSync(p, { recursive: true });
+  privateDir(p);
 }
 
 /** Resolve the workspace for project-scoped commands. */
@@ -114,9 +122,9 @@ export function resolveWorkspace(opt?: string): string {
   // fallback: match against registered non-git project roots if available
   try {
     const regPath = path.join(AMUX_HOME, "registry.json");
-    if (exists(regPath)) {
+    if (regularFile(regPath, AMUX_HOME)) {
       const reg = JSON.parse(fs.readFileSync(regPath, "utf8")) as { projects?: Array<{ roots?: string[] }> };
-      const allRoots = (reg.projects ?? []).flatMap((p) => p.roots ?? []).map(normRoot);
+      const allRoots = (reg.projects ?? []).flatMap((p) => Array.isArray(p?.roots) ? p.roots : []).filter(validRoot).map(normRoot);
       allRoots.sort((a, b) => b.length - a.length);
       const hit = allRoots.find((r) => isWithin(dir, r));
       if (hit) return hit;

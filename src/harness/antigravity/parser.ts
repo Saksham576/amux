@@ -66,15 +66,15 @@ export function parseAgyLines(
   const out: NormalizedEvent[] = [];
   for (const line of lines) {
     const o = parseJsonLine<any>(line);
-    if (!o) continue;
-    const ts: string = o.created_at ?? new Date().toISOString();
+    if (!o || !Number.isInteger(o.step_index)) continue;
+    const ts: string = typeof o.created_at === "string" ? o.created_at : new Date().toISOString();
     const id = `agy:${ctx.sessionId}:${o.step_index}`;
     const base = { agent: "antigravity" as const, sessionId: ctx.sessionId, sessionTitle: ctx.sessionTitle, ts };
 
     switch (o.type) {
       case "USER_INPUT": {
         state.pending = [];
-        const { text, approvedArtifact } = cleanAgyUserText(String(o.content ?? ""));
+        const { text, approvedArtifact } = cleanAgyUserText(typeof o.content === "string" ? o.content : "");
         if (approvedArtifact)
           out.push({ ...base, id: id + ":approve", kind: "decision", text: `用户批准了 ${approvedArtifact}` });
         if (text) out.push({ ...base, id, kind: "user_message", text: truncate(text, LIMITS.user) });
@@ -86,11 +86,11 @@ export function parseAgyLines(
         const calls: any[] = Array.isArray(o.tool_calls) ? o.tool_calls : [];
         const edits: { path: string; op: FileOp }[] = [];
         for (const tc of calls) {
-          const name = String(tc?.name ?? "");
-          const args: Record<string, unknown> = {};
+          const name = typeof tc?.name === "string" ? tc.name : "";
+          const args: Record<string, unknown> = Object.create(null);
           for (const [k, v] of Object.entries(tc?.args ?? {})) args[k] = decodeArg(v);
           const pc: PendingCall = { name };
-          if (EDIT_TOOLS[name]) {
+          if (Object.hasOwn(EDIT_TOOLS, name)) {
             const key = EDIT_TOOLS[name].find((k) => typeof args[k] === "string");
             if (key) {
               const fp = String(args[key]);
@@ -99,7 +99,7 @@ export function parseAgyLines(
               pc.file = fp;
             }
           } else if (RUN_TOOLS.has(name)) {
-            pc.command = String(args.CommandLine ?? "");
+            pc.command = typeof args.CommandLine === "string" ? args.CommandLine : "";
           }
           state.pending.push(pc);
         }
@@ -117,7 +117,7 @@ export function parseAgyLines(
         // every GENERIC row (DONE / RUNNING / ERROR / INVALID) is the result of exactly one queued tool call
         const call = state.pending.shift();
         if (o.status === "RUNNING") break; // backgrounded command: no exit code yet
-        const content = String(o.content ?? "");
+        const content = typeof o.content === "string" ? o.content : "";
         if (call?.command !== undefined) {
           const m = /exited with code (-?\d+)/.exec(content);
           const exitCode = m ? Number(m[1]) : undefined;
@@ -135,7 +135,7 @@ export function parseAgyLines(
             });
           }
         } else if (o.status === "ERROR") {
-          const err = String(o.error ?? content);
+          const err = typeof o.error === "string" ? o.error : content;
           out.push({
             ...base,
             id,
