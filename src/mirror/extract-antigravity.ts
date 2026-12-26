@@ -1,3 +1,4 @@
+import { regularFile, safeId } from '../core/files.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -47,7 +48,7 @@ async function loadFullStepsByIndex(
 ): Promise<{ byStepIndex: Map<number, RawAntigravityStep>; byLineNumber: Map<number, RawAntigravityStep> }> {
   const byStepIndex = new Map<number, RawAntigravityStep>();
   const byLineNumber = new Map<number, RawAntigravityStep>();
-  if (!fs.existsSync(fullTranscriptPath) || (wantedIndices.size === 0 && wantedLineNumbers.size === 0)) {
+  if (!regularFile(fullTranscriptPath) || (wantedIndices.size === 0 && wantedLineNumbers.size === 0)) {
     return { byStepIndex, byLineNumber };
   }
 
@@ -84,7 +85,7 @@ export async function extractAntigravitySession(
   workspacePath: string,
   sessionTitle?: string
 ): Promise<MirrorSession | null> {
-  if (!fs.existsSync(transcriptPath)) {
+  if (!safeId(sessionId) || !regularFile(transcriptPath)) {
     return null;
   }
 
@@ -138,7 +139,7 @@ export async function extractAntigravitySession(
       ((typeof compactStep.step_index === 'number' && fullLookup.byStepIndex.get(compactStep.step_index)) ||
         fullLookup.byLineNumber.get(stepLineNo));
     const step = hydrated && hydrated.type === compactStep.type ? hydrated : compactStep;
-    const timestamp = step.created_at ? new Date(step.created_at).getTime() || Date.now() : Date.now();
+    const timestamp = typeof step.created_at === "string" ? new Date(step.created_at).getTime() || Date.now() : Date.now();
 
     if (step.type === 'USER_INPUT' && step.content) {
       const cleanedUser = cleanAntigravityUserInput(step.content);
@@ -154,9 +155,10 @@ export async function extractAntigravitySession(
       }
     } else if (step.type === 'PLANNER_RESPONSE') {
       // Collect edited files
-      if (step.tool_calls) {
+      if (Array.isArray(step.tool_calls)) {
         for (const call of step.tool_calls) {
-          const keys = call.name ? EDIT_TOOL_PATH_KEYS[call.name] : undefined;
+          const keys = typeof call?.name === "string" && Object.hasOwn(EDIT_TOOL_PATH_KEYS, call.name) ? EDIT_TOOL_PATH_KEYS[call.name] : undefined;
+          if (!keys) continue;
           let argObj: Record<string, unknown> | undefined = call.args;
           if (!argObj && call.arguments) {
             if (typeof call.arguments === 'string') {
@@ -167,10 +169,10 @@ export async function extractAntigravitySession(
               argObj = call.arguments;
             }
           }
-          if (keys && argObj) {
+          if (argObj) {
             for (const k of keys) {
               const decoded = decodeToolStringArg(argObj[k]);
-              if (decoded) modifiedFiles.add(decoded);
+              if (decoded) modifiedFiles.add(decoded.replace(/[\x00-\x1f`]/g, ' '));
             }
           }
         }

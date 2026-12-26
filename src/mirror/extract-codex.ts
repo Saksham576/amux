@@ -1,6 +1,7 @@
+import { regularFile, safeId } from '../core/files.js';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import Database from 'better-sqlite3';
+import { openDatabase } from "../core/sqlite.js";
 import { findHistoryDb } from '../harness/codex/index.js';
 import { cleanCodexUserInput, cleanAssistantOutput, formatMirrorTitle, normalizeTurns } from './cleaner.js';
 import type { CleanTurn, MirrorSession } from './types.js';
@@ -28,10 +29,12 @@ export async function extractCodexSession(
   workspacePath: string,
   sessionTitle?: string
 ): Promise<MirrorSession | null> {
+  if (!safeId(sessionId)) return null;
   const rawTurns: CleanTurn[] = [];
   let firstUserPrompt = '';
 
   if (rolloutPath && fs.existsSync(rolloutPath)) {
+    if (!regularFile(rolloutPath)) return null;
     const fileStream = fs.createReadStream(rolloutPath, { encoding: 'utf-8' });
     const rl = readline.createInterface({
       input: fileStream,
@@ -46,11 +49,11 @@ export async function extractCodexSession(
         const timestamp = item.timestamp ? new Date(item.timestamp).getTime() || Date.now() : Date.now();
         const payload = item.payload;
 
-        if (!payload) continue;
+        if (!Array.isArray(payload?.content)) continue;
 
         if (payload.role === 'user' && payload.content) {
           for (const c of payload.content) {
-            if ((c.type === 'input_text' || c.type === 'text') && c.text) {
+            if (typeof c?.text === 'string' && (c.type === 'input_text' || c.type === 'text') && c.text) {
               const cleaned = cleanCodexUserInput(c.text);
               if (cleaned) {
                 if (!firstUserPrompt) {
@@ -68,7 +71,7 @@ export async function extractCodexSession(
           // Skip intermediate tool-status commentary emitted before final_answer
           if (payload.phase === 'commentary') continue;
           for (const c of payload.content) {
-            if ((c.type === 'output_text' || c.type === 'text') && c.text) {
+            if (typeof c?.text === 'string' && (c.type === 'output_text' || c.type === 'text') && c.text) {
               const cleaned = cleanAssistantOutput(c.text);
               if (cleaned) {
                 rawTurns.push({
@@ -92,7 +95,7 @@ export async function extractCodexSession(
     }
 
     try {
-      const db = new Database(historyDbPath, { readonly: true, fileMustExist: true });
+      const db = openDatabase(historyDbPath, { readonly: true });
       try {
         const rows = db
           .prepare(
@@ -110,7 +113,7 @@ export async function extractCodexSession(
         for (const row of rows) {
           try {
             const data = JSON.parse(row.item_json);
-            const timestamp = row.created_at_ms || Date.now();
+            const timestamp = Number.isFinite(row.created_at_ms) && row.created_at_ms > 0 && row.created_at_ms <= 8.64e15 ? row.created_at_ms : Date.now();
 
             if (row.item_type === 'userMessage') {
               let text = '';

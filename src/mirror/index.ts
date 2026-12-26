@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import Database from 'better-sqlite3';
-import { ANTIGRAVITY_APP_DATA, ANTIGRAVITY_SUMMARIES_DB, isWithin, normRoot } from '../core/paths.js';
+import { openDatabase } from "../core/sqlite.js";
+import { regularFile, safeId } from "../core/files.js";
+import { validRoot, ANTIGRAVITY_APP_DATA, ANTIGRAVITY_SUMMARIES_DB, isWithin, normRoot } from '../core/paths.js';
 import { CodexAppServerClient } from '../harness/codex/appserver.js';
 import * as codexHarness from '../harness/codex/index.js';
 import { findStateDb } from '../harness/codex/index.js';
@@ -58,6 +59,7 @@ interface LatestAgentSession {
 }
 
 function parseAgyTimestampMs(raw: string): number {
+  if (typeof raw !== 'string') return 0;
   const iso = raw.replace(' ', 'T').replace(/(\.\d{3})\d*/, '$1');
   const parsed = Date.parse(iso);
   return Number.isNaN(parsed) ? new Date(raw).getTime() || 0 : parsed;
@@ -97,7 +99,7 @@ function findCodexCandidates(
   if (!stateDbPath || !fs.existsSync(stateDbPath)) return [];
 
   try {
-    const db = new Database(stateDbPath, { readonly: true, fileMustExist: true });
+    const db = openDatabase(stateDbPath, { readonly: true });
     try {
       const cols = (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>).map((c) => c.name);
       const userPredicates = codexUserThreadPredicates(cols).join(' AND ');
@@ -111,13 +113,13 @@ function findCodexCandidates(
       const hasName = cols.includes('name');
       const hasUpdatedAtMs = cols.includes('updated_at_ms');
       const hasCreatedAtMs = cols.includes('created_at_ms');
-      const updatedSelect = hasUpdatedAtMs ? 'updated_at_ms' : 'NULL AS updated_at_ms';
+      const updatedSelect = hasUpdatedAtMs ? 'updated_at_ms' : cols.includes('updated_at') ? 'updated_at * 1000 AS updated_at_ms' : 'NULL AS updated_at_ms';
       const createdSelect = hasCreatedAtMs ? 'created_at_ms' : '0 AS created_at_ms';
       const orderExpr = hasUpdatedAtMs
-        ? `COALESCE(updated_at_ms, ${hasCreatedAtMs ? 'created_at_ms * 1000' : '0'})`
+        ? `COALESCE(updated_at_ms, ${hasCreatedAtMs ? 'created_at_ms' : '0'})`
         : cols.includes('updated_at')
           ? 'COALESCE(updated_at * 1000, 0)'
-          : '0';
+          : 'created_at_ms';
 
       const rows = db
         .prepare(
@@ -125,10 +127,11 @@ function findCodexCandidates(
            FROM threads
            WHERE (cwd IN (${cwdPlaceholders}) OR ${subdirClauses})
              AND ${userPredicates}
+             ${preferredSessionId ? 'AND id = ?' : ''}
            ORDER BY ${orderExpr} DESC
            LIMIT 30`
         )
-        .all(...cwds, ...subdirPatterns) as Array<{
+        .all(...cwds, ...subdirPatterns, ...(preferredSessionId ? [preferredSessionId] : [])) as Array<{
           id: string;
           cwd: string;
           title: string;
@@ -143,18 +146,21 @@ function findCodexCandidates(
       const candidates: LatestAgentSession[] = [];
 
       for (const row of rows) {
-        const rowNormCwd = normRoot(row.cwd || workspacePath);
-        if (!isWithin(rowNormCwd, workspacePath) && (!altWorkspacePath || !isWithin(row.cwd, altWorkspacePath))) {
+        if (!safeId(row.id) || !validRoot(row.cwd)) continue;
+        const rowNormCwd = normRoot(row.cwd);
+        // A removed worktree can no longer be realpathed through its workspace alias.
+        if (!isWithin(rowNormCwd, workspacePath) &&
+            !(altWorkspacePath && isWithin(path.resolve(row.cwd), altWorkspacePath) && !fs.existsSync(row.cwd))) {
           continue;
         }
-        const label = row.name || row.title || '';
-        const hasRollout = Boolean(row.rollout_path && fs.existsSync(row.rollout_path));
+        const label = [row.name, row.title].find((s) => typeof s === 'string' && s) || '';
+        const hasRollout = Boolean(row.rollout_path && regularFile(row.rollout_path, path.dirname(stateDbPath)));
         if (shouldSkipMirroredSession('codex', row.id, label, hasRollout ? row.rollout_path : null)) {
           continue;
         }
         if (!hasRollout && !hasHistoryDb) continue;
 
-        const dbTs = row.updated_at_ms || (row.created_at_ms ?? 0) * 1000;
+        const dbTs = row.updated_at_ms || (row.created_at_ms ?? 0);
         const mtime = hasRollout ? safeFileMtimeMs(row.rollout_path) : 0;
 
         candidates.push({
@@ -167,13 +173,7 @@ function findCodexCandidates(
         });
       }
 
-      candidates.sort((a, b) => {
-        if (preferredSessionId) {
-          if (a.id === preferredSessionId && b.id !== preferredSessionId) return -1;
-          if (b.id === preferredSessionId && a.id !== preferredSessionId) return 1;
-        }
-        return b.updatedAtMs - a.updatedAtMs;
-      });
+      candidates.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       return candidates;
     } finally {
       db.close();
@@ -191,12 +191,12 @@ function findAntigravityCandidates(
   workspacePath: string,
   preferredSessionId?: string
 ): LatestAgentSession[] {
-  if (!fs.existsSync(ANTIGRAVITY_SUMMARIES_DB)) return [];
+  if (!regularFile(ANTIGRAVITY_SUMMARIES_DB, ANTIGRAVITY_APP_DATA)) return [];
   const normWs = normRoot(workspacePath);
   const encodedUri = pathToFileURL(normWs).href;
 
   try {
-    const db = new Database(ANTIGRAVITY_SUMMARIES_DB, { readonly: true, fileMustExist: true });
+    const db = openDatabase(ANTIGRAVITY_SUMMARIES_DB, { readonly: true });
     try {
       const cols = new Set(
         (db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -209,18 +209,18 @@ function findAntigravityCandidates(
         subagentClauses.push('(nesting_depth IS NULL OR nesting_depth = 0)');
       }
       const extraWhere = subagentClauses.length ? `AND ${subagentClauses.join(' AND ')}` : '';
-      const hasWorkspaceUris = cols.has('workspace_uris');
+      if (!cols.has("workspace_uris")) return [];
 
       const rows = db
         .prepare(
-          `SELECT conversation_id, title, last_modified_time${hasWorkspaceUris ? ', workspace_uris' : ''}
+          `SELECT conversation_id, title, last_modified_time, workspace_uris
            FROM conversation_summaries
            WHERE (workspace_uris LIKE ? OR workspace_uris LIKE ?)
-             ${extraWhere}
+             ${extraWhere} ${preferredSessionId ? 'AND conversation_id = ?' : ''}
            ORDER BY last_modified_time DESC
            LIMIT 30`
         )
-        .all(`%${encodedUri}%`, `%file://${workspacePath}%`) as Array<{
+        .all(`%${encodedUri}%`, `%file://${workspacePath}%`, ...(preferredSessionId ? [preferredSessionId] : [])) as Array<{
           conversation_id: string;
           title: string;
           last_modified_time: string;
@@ -230,7 +230,7 @@ function findAntigravityCandidates(
       const candidates: LatestAgentSession[] = [];
 
       for (const row of rows) {
-        if (row.workspace_uris && !antigravityWorkspaceMatches(row.workspace_uris, normWs, true)) continue;
+        if (!safeId(row.conversation_id) || !antigravityWorkspaceMatches(row.workspace_uris, normWs, true)) continue;
 
         const transcriptPath = path.join(
           ANTIGRAVITY_APP_DATA,
@@ -241,7 +241,7 @@ function findAntigravityCandidates(
           'transcript.jsonl'
         );
 
-        if (!fs.existsSync(transcriptPath)) continue;
+        if (!regularFile(transcriptPath, ANTIGRAVITY_APP_DATA)) continue;
         if (shouldSkipMirroredSession('antigravity', row.conversation_id, row.title, transcriptPath)) continue;
 
         let matchedWs = normWs;
@@ -250,7 +250,7 @@ function findAntigravityCandidates(
             const parsed = JSON.parse(row.workspace_uris);
             if (Array.isArray(parsed)) {
               const hit = parsed
-                .filter((u): u is string => typeof u === 'string')
+                .filter(validRoot)
                 .map(normRoot)
                 .find((u) => isWithin(u, normWs));
               if (hit) matchedWs = hit;
@@ -264,20 +264,14 @@ function findAntigravityCandidates(
         candidates.push({
           agent: 'antigravity',
           id: row.conversation_id,
-          title: row.title || 'Antigravity Session',
+          title: typeof row.title === 'string' && row.title || 'Antigravity Session',
           updatedAtMs: Math.max(dbTs, mtime),
           filePath: transcriptPath,
           workspacePath: matchedWs,
         });
       }
 
-      candidates.sort((a, b) => {
-        if (preferredSessionId) {
-          if (a.id === preferredSessionId && b.id !== preferredSessionId) return -1;
-          if (b.id === preferredSessionId && a.id !== preferredSessionId) return 1;
-        }
-        return b.updatedAtMs - a.updatedAtMs;
-      });
+      candidates.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       return candidates;
     } finally {
       db.close();
@@ -327,11 +321,13 @@ async function resolveFirstNonEmptyAntigravity(
  * Mirror the latest conversational context from one agent to the other.
  */
 export async function mirrorLatestSession(options: MirrorOptions): Promise<MirrorResult> {
+  if (!options.workspacePath?.trim() || (options.sourceSessionId !== undefined && !safeId(options.sourceSessionId)) ||
+      [options.source, options.target].some((v) => v !== undefined && v !== 'codex' && v !== 'antigravity')) throw new Error("Invalid mirror options");
   const resolvedWorkspace = path.resolve(options.workspacePath);
   const canonicalWorkspace = normRoot(resolvedWorkspace);
 
   return await withWorkspaceMirrorLock(canonicalWorkspace, async () => {
-    let source = options.source;
+    let source = options.source ?? (options.target === 'codex' ? 'antigravity' : options.target === 'antigravity' ? 'codex' : undefined);
     let target = options.target;
 
     const codexCandidates =

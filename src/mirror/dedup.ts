@@ -2,27 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import Database from 'better-sqlite3';
-import { AMUX_HOME, ANTIGRAVITY_APP_DATA, ANTIGRAVITY_SUMMARIES_DB, isWithin, normRoot } from '../core/paths.js';
+import { checkPath, regularFile, safeId } from "../core/files.js";
+import { openDatabase, withLock } from "../core/sqlite.js";
+import { CODEX_HOME, validRoot, AMUX_HOME, ANTIGRAVITY_APP_DATA, ANTIGRAVITY_SUMMARIES_DB, isWithin, normRoot } from '../core/paths.js';
 import { CodexAppServerClient } from '../harness/codex/appserver.js';
 import { findStateDb } from '../harness/codex/index.js';
 import { antigravityRequest } from './antigravity-api.js';
 import * as mirrorState from './state.js';
 import type { CleanTurn, MirrorSession } from './types.js';
-
-const inProcessLocks = new Map<string, Promise<unknown>>();
-const STALE_LOCK_MS = 120_000;
-const LOCK_TIMEOUT_MS = 60_000;
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function stateFn<K extends keyof typeof mirrorState>(key: K): (typeof mirrorState)[K] | undefined {
   return key in mirrorState ? mirrorState[key] : undefined;
@@ -54,68 +41,7 @@ function computeTurnsFingerprint(turns: CleanTurn[]): string {
 export async function withWorkspaceMirrorLock<T>(workspacePath: string, fn: () => Promise<T>): Promise<T> {
   const norm = normRoot(workspacePath);
   const hash = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
-  const prev = inProcessLocks.get(hash) ?? Promise.resolve();
-
-  let releaseInProcess!: () => void;
-  const current = new Promise<void>((resolve) => {
-    releaseInProcess = resolve;
-  });
-  inProcessLocks.set(hash, prev.then(() => current, () => current));
-
-  await prev.catch(() => {});
-  const lockDir = path.join(AMUX_HOME, 'locks');
-  const lockFile = path.join(lockDir, `mirror-${hash}.lock`);
-  let acquired = false;
-
-  try {
-    fs.mkdirSync(lockDir, { recursive: true });
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-
-    while (!acquired) {
-      try {
-        const fd = fs.openSync(lockFile, 'wx');
-        try {
-          fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), workspacePath: norm }));
-        } finally {
-          fs.closeSync(fd);
-        }
-        acquired = true;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-        let reclaim = false;
-        try {
-          const raw = JSON.parse(fs.readFileSync(lockFile, 'utf8')) as { pid?: number; startedAt?: number };
-          const age = Date.now() - (raw.startedAt ?? 0);
-          if (!raw.pid || !isPidAlive(raw.pid) || age > STALE_LOCK_MS) {
-            reclaim = true;
-          }
-        } catch {
-          reclaim = true;
-        }
-        if (reclaim) {
-          try { fs.unlinkSync(lockFile); } catch {}
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error(`等待工作区镜像锁超时 (${norm})`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
-
-    return await fn();
-  } finally {
-    if (acquired) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(lockFile, 'utf8')) as { pid?: number };
-        if (raw.pid === process.pid) fs.unlinkSync(lockFile);
-      } catch {}
-    }
-    releaseInProcess();
-    if (inProcessLocks.get(hash) === current) {
-      inProcessLocks.delete(hash);
-    }
-  }
+  return withLock(path.join(AMUX_HOME, 'locks', `mirror-${hash}.sqlite`), fn);
 }
 
 /** Build SQLite WHERE predicates that exclude Codex subagent threads across schema versions */
@@ -146,26 +72,21 @@ export function antigravityWorkspaceMatches(
   normWorkspace: string,
   allowSubdirs = false
 ): boolean {
-  if (!workspaceUrisRaw) return false;
-  try {
-    const parsed = JSON.parse(workspaceUrisRaw);
-    if (Array.isArray(parsed)) {
-      return parsed.some((u) => {
-        if (typeof u !== 'string') return false;
-        const candidate = normRoot(u);
-        return allowSubdirs ? isWithin(candidate, normWorkspace) : candidate === normWorkspace;
-      });
-    }
-  } catch {}
-  const encoded = pathToFileURL(normWorkspace).href;
-  return workspaceUrisRaw.includes(encoded) || workspaceUrisRaw.includes(`file://${normWorkspace}`);
+  if (typeof workspaceUrisRaw !== "string") return false;
+  let parsed: unknown;
+  try { parsed = JSON.parse(workspaceUrisRaw); } catch { parsed = workspaceUrisRaw; }
+  return (Array.isArray(parsed) ? parsed : [parsed]).some((uri) => {
+    if (!validRoot(uri)) return false;
+    const candidate = normRoot(uri);
+    return allowSubdirs ? isWithin(candidate, normWorkspace) : candidate === normWorkspace;
+  });
 }
 
 function isKnownCodexSubagentThread(threadId: string): boolean {
   const stateDbPath = findStateDb();
   if (!stateDbPath || !fs.existsSync(stateDbPath)) return false;
   try {
-    const db = new Database(stateDbPath, { readonly: true, fileMustExist: true });
+    const db = openDatabase(stateDbPath, { readonly: true });
     try {
       const cols = new Set(
         (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -185,9 +106,9 @@ function isKnownCodexSubagentThread(threadId: string): boolean {
 }
 
 function isKnownAntigravitySubagentConversation(conversationId: string): boolean {
-  if (!fs.existsSync(ANTIGRAVITY_SUMMARIES_DB)) return false;
+  if (!regularFile(ANTIGRAVITY_SUMMARIES_DB, ANTIGRAVITY_APP_DATA)) return false;
   try {
-    const db = new Database(ANTIGRAVITY_SUMMARIES_DB, { readonly: true, fileMustExist: true });
+    const db = openDatabase(ANTIGRAVITY_SUMMARIES_DB, { readonly: true });
     try {
       const cols = new Set(
         (db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -212,7 +133,7 @@ export function extractCodexStoredState(rolloutPath: string): {
   hasInteractiveActivity: boolean;
   fingerprint: string;
 } | null {
-  if (!rolloutPath || !fs.existsSync(rolloutPath)) return null;
+  if (!rolloutPath || !regularFile(rolloutPath)) return null;
   try {
     const turns: CleanTurn[] = [];
     let hasInteractiveActivity = false;
@@ -220,8 +141,10 @@ export function extractCodexStoredState(rolloutPath: string): {
     for (const line of fs.readFileSync(rolloutPath, 'utf8').split('\n')) {
       if (!line) continue;
       try {
-        entries.push(JSON.parse(line));
-      } catch {}
+        const entry = JSON.parse(line);
+        if (typeof entry?.type !== 'string') return null;
+        entries.push(entry);
+      } catch { return null; }
     }
 
     // thread/start emits developer/AGENTS.md/environment_context preamble before thread_settings_applied;
@@ -317,11 +240,12 @@ export function hasUserContinuedAntigravityMirror(conversationId: string, transc
   const info = typeof getInfo === 'function' ? getInfo(conversationId) : null;
   if (info?.preservedUserContinuation) return true;
 
+  if (!safeId(conversationId)) return false;
   const resolvedTranscript =
     transcriptPath ??
     path.join(ANTIGRAVITY_APP_DATA, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
 
-  if (resolvedTranscript && fs.existsSync(resolvedTranscript)) {
+  if (resolvedTranscript && regularFile(resolvedTranscript, ANTIGRAVITY_APP_DATA)) {
     try {
       const lines = fs
         .readFileSync(resolvedTranscript, 'utf8')
@@ -348,7 +272,7 @@ export function hasUserContinuedAntigravityMirror(conversationId: string, transc
   const convDbPath = path.join(ANTIGRAVITY_APP_DATA, 'conversations', `${conversationId}.db`);
   if (info && info.turnCount > 0 && fs.existsSync(convDbPath)) {
     try {
-      const db = new Database(convDbPath, { readonly: true, fileMustExist: true });
+      const db = openDatabase(convDbPath, { readonly: true });
       try {
         const row = db
           .prepare(
@@ -395,21 +319,23 @@ async function readAntigravityStoredState(cascadeId: string): Promise<{
     readback = await antigravityRequest('GetCascadeTrajectory', { cascadeId, trajectoryVerbosity: 3 });
   } catch (err) {
     const msg = (err as Error).message ?? '';
-    if (/HTTP (404|400|500)/.test(msg)) {
+    if (/HTTP 404\b/.test(msg)) {
       return { exists: false, numTotalSteps: 0, hasInteractiveActivity: false, fingerprint: '' };
     }
     throw err;
   }
 
-  const steps = [...(readback?.trajectory?.steps ?? [])];
+  if (!Array.isArray(readback?.trajectory?.steps)) throw new Error("Missing trajectory steps");
+  const steps = [...readback.trajectory.steps];
   const total = readback?.numTotalSteps ?? steps.length;
+  if (!Number.isSafeInteger(total) || total < steps.length || total > 100000) throw new Error("Invalid trajectory length");
   while (steps.length < total) {
     const page = await antigravityRequest('GetCascadeTrajectorySteps', {
       cascadeId,
       trajectoryVerbosity: 3,
       stepOffset: steps.length,
     });
-    if (!page?.steps?.length) break;
+    if (!Array.isArray(page?.steps) || !page.steps.length || page.steps.length > total - steps.length) throw new Error("Incomplete trajectory");
     steps.push(...page.steps);
   }
 
@@ -438,6 +364,10 @@ async function readAntigravityStoredState(cascadeId: string): Promise<{
 }
 
 export function deleteAntigravityMirrorFiles(cascadeId: string): void {
+  if (!safeId(cascadeId)) throw new Error("Invalid conversation id");
+  checkPath(AMUX_HOME, path.join(AMUX_HOME, 'imports'));
+  checkPath(ANTIGRAVITY_APP_DATA, path.join(ANTIGRAVITY_APP_DATA, 'brain', cascadeId));
+  checkPath(ANTIGRAVITY_APP_DATA, path.join(ANTIGRAVITY_APP_DATA, 'conversations'));
   fs.rmSync(path.join(AMUX_HOME, 'imports', `${cascadeId}.db`), { force: true });
   fs.rmSync(path.join(ANTIGRAVITY_APP_DATA, 'brain', cascadeId), { recursive: true, force: true });
   const convDb = path.join(ANTIGRAVITY_APP_DATA, 'conversations', `${cascadeId}.db`);
@@ -446,7 +376,7 @@ export function deleteAntigravityMirrorFiles(cascadeId: string): void {
     if (stat.isSymbolicLink()) {
       const linkTarget = fs.readlinkSync(convDb);
       const resolved = path.resolve(path.dirname(convDb), linkTarget);
-      if (resolved.startsWith(path.resolve(AMUX_HOME) + path.sep) || !fs.existsSync(convDb)) {
+      if (resolved === path.resolve(AMUX_HOME, 'imports', `${cascadeId}.db`)) {
         fs.rmSync(convDb, { force: true });
       }
     }
@@ -454,9 +384,9 @@ export function deleteAntigravityMirrorFiles(cascadeId: string): void {
 }
 
 function existsInAntigravitySummariesDb(cascadeId: string): boolean {
-  if (!fs.existsSync(ANTIGRAVITY_SUMMARIES_DB)) return false;
+  if (!regularFile(ANTIGRAVITY_SUMMARIES_DB, ANTIGRAVITY_APP_DATA)) return false;
   try {
-    const db = new Database(ANTIGRAVITY_SUMMARIES_DB, { readonly: true, fileMustExist: true });
+    const db = openDatabase(ANTIGRAVITY_SUMMARIES_DB, { readonly: true });
     try {
       const row = db
         .prepare('SELECT 1 FROM conversation_summaries WHERE conversation_id = ?')
@@ -480,22 +410,17 @@ async function retireAntigravityTargetIfUntouched(
     ? { agent: 'antigravity' as const, sourceId: expected.sourceId, turnCount: expected.turnCount ?? 0 }
     : undefined;
 
-  if (options.liveSummaries && !options.liveSummaries[oldId] && !existsInAntigravitySummariesDb(oldId)) {
-    deleteAntigravityMirrorFiles(oldId);
-    markSuperseded?.(oldId, { dropSourceId: options.dropSourceId, fallback });
-    return 'missing';
-  }
-
+  if (!safeId(oldId)) throw new Error("Invalid mirror id");
   const stored = await readAntigravityStoredState(oldId);
   if (!stored.exists) {
-    deleteAntigravityMirrorFiles(oldId);
+    // Stop retrying a confirmed 404, but leave any local backing files intact.
     markSuperseded?.(oldId, { dropSourceId: options.dropSourceId, fallback });
     return 'missing';
   }
 
   const userContinued =
-    stored.hasInteractiveActivity ||
-    (expected.turnCount !== undefined && expected.turnCount > 0 && stored.numTotalSteps > expected.turnCount) ||
+    !stored.fingerprint || stored.hasInteractiveActivity ||
+    (expected.turnCount !== undefined && expected.turnCount > 0 && stored.numTotalSteps !== expected.turnCount) ||
     Boolean(
       expected.fingerprint &&
       expected.turnCount !== undefined &&
@@ -537,27 +462,20 @@ async function retireCodexTargetIfUntouched(
     throw err;
   }
 
-  if (!readback?.thread || readback.thread.archived) {
+  if (!readback?.thread || readback.thread.id !== oldId) return 'preserved';
+  if (readback.thread.archived) {
     markSuperseded?.(oldId, { dropSourceId: options.dropSourceId, fallback });
     return 'missing';
   }
 
-  const stored = readback.thread.path ? extractCodexStoredState(readback.thread.path) : null;
-  if (stored) {
-    const userContinued =
-      stored.hasInteractiveActivity ||
-      (expected.turnCount !== undefined && expected.turnCount > 0 && stored.turns.length > expected.turnCount) ||
-      Boolean(
-        expected.fingerprint &&
-        expected.turnCount !== undefined &&
-        stored.turns.length === expected.turnCount &&
-        stored.fingerprint !== expected.fingerprint
-      );
-
-    if (userContinued) {
-      markSuperseded?.(oldId, { preservedUserContinuation: true, fallback });
-      return 'preserved';
-    }
+  if (!regularFile(readback.thread.path, CODEX_HOME)) return 'preserved';
+  const stored = extractCodexStoredState(readback.thread.path);
+  if (!stored || !stored.turns.length) return 'preserved';
+  if (stored.hasInteractiveActivity ||
+      (expected.turnCount && stored.turns.length !== expected.turnCount) ||
+      (expected.fingerprint && stored.fingerprint !== expected.fingerprint)) {
+    markSuperseded?.(oldId, { preservedUserContinuation: true, fallback });
+    return 'preserved';
   }
 
   await client.request('thread/archive', { threadId: oldId });
@@ -570,7 +488,7 @@ function findSameTitleAntigravityMirrors(workspacePath: string, title: string, e
   const normWs = normRoot(workspacePath);
   const encodedUri = pathToFileURL(normWs).href;
   try {
-    const db = new Database(ANTIGRAVITY_SUMMARIES_DB, { readonly: true, fileMustExist: true });
+    const db = openDatabase(ANTIGRAVITY_SUMMARIES_DB, { readonly: true });
     try {
       const cols = new Set(
         (db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -591,7 +509,7 @@ function findSameTitleAntigravityMirrors(workspacePath: string, title: string, e
           workspace_uris: string;
         }>;
       return rows
-        .filter((r) => antigravityWorkspaceMatches(r.workspace_uris, normWs))
+        .filter((r) => safeId(r.conversation_id) && antigravityWorkspaceMatches(r.workspace_uris, normWs))
         .map((r) => r.conversation_id);
     } finally {
       db.close();
@@ -607,7 +525,7 @@ function findSameTitleCodexMirrors(workspacePath: string, title: string, exclude
   if (!stateDbPath || !fs.existsSync(stateDbPath)) return [];
   const normWs = normRoot(workspacePath);
   try {
-    const db = new Database(stateDbPath, { readonly: true, fileMustExist: true });
+    const db = openDatabase(stateDbPath, { readonly: true });
     try {
       const cols = new Set(
         (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -642,7 +560,7 @@ export async function cleanupSupersededAntigravityTargets(
   const prior = typeof getPrior === 'function' ? getPrior(sourceSessionId, 'antigravity', keepTargetId) : [];
   const untrackedCandidates = current
     ? findSameTitleAntigravityMirrors(current.workspacePath, current.title, keepTargetId)
-        .filter((id) => !prior.some((p) => p.targetSessionId === id))
+        .filter((id) => !stateFn('isMirrorTarget')?.(id) && !prior.some((p) => p.targetSessionId === id))
     : [];
 
   if (prior.length === 0 && untrackedCandidates.length === 0) return 0;
@@ -696,7 +614,7 @@ export async function cleanupSupersededCodexTargets(
   const prior = typeof getPrior === 'function' ? getPrior(sourceSessionId, 'codex', keepTargetId) : [];
   const untrackedCandidates = current
     ? findSameTitleCodexMirrors(current.workspacePath, current.title, keepTargetId)
-        .filter((row) => !prior.some((p) => p.targetSessionId === row.id))
+        .filter((row) => !stateFn('isMirrorTarget')?.(row.id) && !prior.some((p) => p.targetSessionId === row.id))
     : [];
 
   if (prior.length === 0 && untrackedCandidates.length === 0) return 0;
@@ -718,6 +636,7 @@ export async function cleanupSupersededCodexTargets(
   if (current?.fingerprint) {
     for (const candidate of untrackedCandidates) {
       try {
+        if (!safeId(candidate.id) || !regularFile(candidate.rollout_path, CODEX_HOME)) continue;
         const stored = extractCodexStoredState(candidate.rollout_path);
         if (!stored || stored.hasInteractiveActivity) continue;
         if (stored.fingerprint === current.fingerprint) {
@@ -744,7 +663,7 @@ function codexKeeperExists(keepTargetId: string): boolean {
   const stateDbPath = findStateDb();
   if (!stateDbPath || !fs.existsSync(stateDbPath)) return false;
   try {
-    const db = new Database(stateDbPath, { readonly: true, fileMustExist: true });
+    const db = openDatabase(stateDbPath, { readonly: true });
     try {
       const row = db.prepare('SELECT archived FROM threads WHERE id = ?').get(keepTargetId) as { archived: number } | undefined;
       return Boolean(row && row.archived === 0);
@@ -777,7 +696,7 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
   const stateDbForRetry = findStateDb();
   if (stateDbForRetry && fs.existsSync(stateDbForRetry)) {
     try {
-      const db = new Database(stateDbForRetry, { readonly: true, fileMustExist: true });
+      const db = openDatabase(stateDbForRetry, { readonly: true });
       try {
         const cols = new Set(
           (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -849,9 +768,9 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
   }
 
   // Sweep untracked byte-identical [来自 Codex] duplicates in Antigravity summaries DB
-  if (fs.existsSync(ANTIGRAVITY_SUMMARIES_DB)) {
+  if (regularFile(ANTIGRAVITY_SUMMARIES_DB, ANTIGRAVITY_APP_DATA)) {
     try {
-      const db = new Database(ANTIGRAVITY_SUMMARIES_DB, { readonly: true, fileMustExist: true });
+      const db = openDatabase(ANTIGRAVITY_SUMMARIES_DB, { readonly: true });
       let dupBuckets: Array<Array<{ conversation_id: string; title: string; workspace_uris: string; last_modified_time: string }>> = [];
       try {
         const cols = new Set(
@@ -871,12 +790,14 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
 
         const byTitleAndWs = new Map<string, typeof rows>();
         for (const row of rows) {
-          let wsKey = row.workspace_uris;
+          if (!safeId(row.conversation_id)) continue;
+          let wsKey: string;
           try {
             const parsed = JSON.parse(row.workspace_uris);
-            if (Array.isArray(parsed)) wsKey = parsed.map((u: string) => normRoot(u)).sort().join('|');
-          } catch {}
-          const k = `${wsKey}::${row.title}`;
+            if (!Array.isArray(parsed) || !parsed.length || !parsed.every(validRoot)) continue;
+            wsKey = JSON.stringify(parsed.map(normRoot).sort());
+          } catch { continue; }
+          const k = JSON.stringify([wsKey, row.title]);
           const list = byTitleAndWs.get(k) ?? [];
           list.push(row);
           byTitleAndWs.set(k, list);
@@ -918,6 +839,7 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
               });
               for (const dup of identicalRows.slice(1)) {
                 try {
+                  if (activeTargetIds.has(dup.conversation_id)) continue;
                   if (summaries && !summaries[dup.conversation_id] && !existsInAntigravitySummariesDb(dup.conversation_id)) {
                     continue;
                   }
@@ -943,14 +865,14 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
   const stateDbPath = findStateDb();
   if (stateDbPath && fs.existsSync(stateDbPath)) {
     try {
-      const db = new Database(stateDbPath, { readonly: true, fileMustExist: true });
+      const db = openDatabase(stateDbPath, { readonly: true });
       try {
         const cols = new Set(
           (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>).map((c) => c.name)
         );
         const labelExpr = cols.has('name') ? "COALESCE(NULLIF(name, ''), NULLIF(title, ''), '')" : "COALESCE(title, '')";
         const updatedExpr = cols.has('updated_at_ms')
-          ? 'COALESCE(updated_at_ms, created_at_ms * 1000)'
+          ? 'COALESCE(updated_at_ms, 0)'
           : 'COALESCE(updated_at * 1000, 0)';
         const rows = db
           .prepare(
@@ -963,8 +885,9 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
 
         const byCwdAndLabel = new Map<string, Array<{ id: string; cwd: string; rollout_path: string; updated_at_ms: number }>>();
         for (const row of rows) {
+          if (!safeId(row.id) || !validRoot(row.cwd) || !regularFile(row.rollout_path, CODEX_HOME)) continue;
           const normCwd = normRoot(row.cwd);
-          const k = `${normCwd}::${row.label}`;
+          const k = JSON.stringify([normCwd, row.label]);
           const list = byCwdAndLabel.get(k) ?? [];
           list.push({ id: row.id, cwd: normCwd, rollout_path: row.rollout_path, updated_at_ms: row.updated_at_ms });
           byCwdAndLabel.set(k, list);
@@ -1040,7 +963,7 @@ export async function reconcileMirrorDuplicates(): Promise<{ antigravityDeleted:
               });
               for (const dup of identicalRows.slice(1)) {
                 try {
-                  if (!codexKeeperExists(dup.id)) continue;
+                  if (activeTargetIds.has(dup.id) || !codexKeeperExists(dup.id)) continue;
                   const c = await ensureClient();
                   await c.request('thread/archive', { threadId: dup.id });
                   stateFn('markMirrorTargetSuperseded')?.(dup.id, {

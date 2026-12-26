@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { checkPath, privateDir, safeId } from "../core/files.js";
+import { backupDb, openDatabase } from "../core/sqlite.js";
 import { ANTIGRAVITY_APP_DATA } from '../core/paths.js';
 import type { MirrorSession } from './types.js';
 
@@ -28,8 +29,10 @@ function timestamp(iso: string): Buffer {
 
 /** Stop before importing if the installed native storage layout has changed. */
 export function validateNativeStorageFormat(templateId: string): void {
+  if (!safeId(templateId)) throw new Error("Invalid template id");
   const sample = path.join(ANTIGRAVITY_APP_DATA, 'conversations', `${templateId}.db`);
-  const db = new Database(sample, { readonly: true, fileMustExist: true });
+  checkPath(ANTIGRAVITY_APP_DATA, sample);
+  const db = openDatabase(sample, { readonly: true });
   try {
     const expected: Record<string, string[]> = {
       steps: ['idx', 'step_type', 'status', 'has_subtrajectory', 'metadata', 'error_details', 'permissions', 'task_details', 'render_info', 'step_payload', 'step_format'],
@@ -49,20 +52,28 @@ export function validateNativeStorageFormat(templateId: string): void {
 
 /** Build a new import from the app's own SQLite template, preserving native metadata. */
 export async function prepareNativeImport(templateId: string, id: string, session: MirrorSession, directory: string): Promise<string> {
+  if (!safeId(templateId) || !safeId(id) || id === templateId || Buffer.byteLength(id) !== Buffer.byteLength(templateId)) {
+    throw new Error("Invalid import identity");
+  }
+  privateDir(directory);
   const sourcePath = path.join(ANTIGRAVITY_APP_DATA, 'conversations', `${templateId}.db`);
   const output = path.join(directory, `${id}.db`);
-  const source = new Database(sourcePath, { readonly: true, fileMustExist: true, timeout: 5000 });
-  try { await source.backup(output); } finally { source.close(); }
-  const db = new Database(output);
+  checkPath(ANTIGRAVITY_APP_DATA, sourcePath);
+  checkPath(directory, output);
+  const temp = fs.mkdtempSync(path.join(directory, ".amux-import-"));
+  const staged = path.join(temp, "import.db");
   try {
-    db.transaction(() => {
+    await backupDb(sourcePath, staged);
+    const db = openDatabase(staged);
+    try {
+      db.exec("BEGIN IMMEDIATE");
       const count = db.prepare('SELECT COUNT(*) AS count FROM steps').get() as { count: number };
       if (count.count !== 0) throw new Error('原生镜像模板已产生对话，停止导入');
       db.prepare('UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?').run(crypto.randomUUID(), id);
       const metadata = db.prepare('SELECT id, data FROM trajectory_metadata_blob').all() as Array<{ id: string; data: Buffer }>;
       for (const row of metadata) {
         // UUIDs have equal UTF-8 lengths, preserving protobuf field framing.
-        const replaced = Buffer.from(row.data.toString('latin1').split(templateId).join(id), 'latin1');
+        const replaced = Buffer.from(Buffer.from(row.data).toString('latin1').split(templateId).join(id), 'latin1');
         db.prepare('UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?').run(replaced, row.id);
       }
       const insert = db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, 3, ?, ?)');
@@ -74,7 +85,10 @@ export async function prepareNativeImport(templateId: string, id: string, sessio
         const payload = Buffer.concat([integer(1, type), integer(4, 3), field(5, meta), field(user ? 19 : 20, content)]);
         insert.run(index, type, meta, payload);
       });
-    })();
-  } finally { db.close(); }
-  return output;
+      db.exec("COMMIT");
+    } finally { db.close(); }
+    // Publish without replacing another conversation if the id already exists.
+    fs.linkSync(staged, output);
+    return output;
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }

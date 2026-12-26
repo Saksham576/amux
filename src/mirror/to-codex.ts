@@ -1,3 +1,5 @@
+import { checkPath, regularFile, safeId } from '../core/files.js';
+import { CODEX_HOME } from '../core/paths.js';
 import fs from 'node:fs';
 import { CodexAppServerClient } from '../harness/codex/appserver.js';
 import { formatMirrorTitle } from './cleaner.js';
@@ -8,10 +10,10 @@ import type { MirrorResult, MirrorSession } from './types.js';
 
 export async function mirrorToCodex(session: MirrorSession): Promise<MirrorResult> {
   const client = new CodexAppServerClient();
-  await client.start();
 
   let createdThreadId: string | undefined;
   try {
+    await client.start();
     const projectId = findCodexProjectId(session.workspacePath);
 
     // 1. Start a new thread under the target project cwd and bind projectId if found
@@ -20,9 +22,9 @@ export async function mirrorToCodex(session: MirrorSession): Promise<MirrorResul
       ...(projectId ? { projectId } : {}),
     });
 
-    const threadId: string = startRes.thread?.id || startRes.threadId || startRes.id;
-    if (!threadId) {
-      throw new Error(`Failed to create thread in Codex: unexpected response ${JSON.stringify(startRes)}`);
+    const threadId: string = startRes?.thread?.id || startRes?.threadId || startRes?.id;
+    if (!safeId(threadId)) {
+      throw new Error(`Failed to create thread in Codex: invalid response`);
     }
 
     createdThreadId = threadId;
@@ -70,15 +72,23 @@ export async function mirrorToCodex(session: MirrorSession): Promise<MirrorResul
     }
 
     const readback = await client.request('thread/read', { threadId, includeTurns: true });
-    if (readback.thread?.id !== threadId || !readback.thread.path) throw new Error('Codex 原生会话读回失败');
+    const rollout = readback?.thread?.path;
+    if (readback?.thread?.id !== threadId || typeof rollout !== 'string' || !rollout) throw new Error('Codex 原生会话读回失败');
     const fp = sessionFingerprint(session);
     let matched = false;
     for (let attempt = 0; attempt < 25; attempt++) {
-      const storedMessages = fs.readFileSync(readback.thread.path, 'utf8').split('\n').filter(Boolean)
+      // The app-server can return the path before its writer creates the rollout.
+      checkPath(CODEX_HOME, rollout);
+      if (!regularFile(rollout, CODEX_HOME)) {
+        if (fs.existsSync(rollout) || attempt === 24) throw new Error('Codex 原生会话读回失败');
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      const storedMessages = fs.readFileSync(rollout, 'utf8').split('\n').filter(Boolean)
         .map((line) => { try { return JSON.parse(line); } catch { return null; } })
         .filter((entry) => entry?.type === 'response_item' && entry.payload?.type === 'message'
-          && ['user', 'assistant'].includes(entry.payload.role))
-        .map((entry) => ({ role: entry.payload.role, text: entry.payload.content.map((part: any) => part.text ?? '').join(''), timestamp: 0 }));
+          && ['user', 'assistant'].includes(entry.payload.role) && Array.isArray(entry.payload.content))
+        .map((entry) => ({ role: entry.payload.role, text: entry.payload.content.map((part: any) => typeof part?.text === 'string' ? part.text : '').join(''), timestamp: 0 }));
       const tail = storedMessages.slice(-session.turns.length);
       if (tail.length === session.turns.length && sessionFingerprint({ ...session, turns: tail }) === fp) {
         matched = true;

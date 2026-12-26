@@ -5,6 +5,7 @@ import type { CleanTurn } from './types.js';
  * Strips <USER_REQUEST>, <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>, <RULE...>, artifact approval preamble, and system prompts.
  */
 export function cleanAntigravityUserInput(raw: string): string {
+  if (typeof raw !== "string") return "";
   let text = raw.replace(/Comments on artifact URI:[\s\S]*?(?=<USER_REQUEST>|$)/gi, '');
 
   // Extract content between <USER_REQUEST> if present (including fallback when closing tag was truncated)
@@ -34,6 +35,7 @@ export function cleanAntigravityUserInput(raw: string): string {
  * Strips AGENTS.md preamble, <environment_context>, <app-context>, Codex Desktop attachment headers, and system injection blocks.
  */
 export function cleanCodexUserInput(raw: string): string {
+  if (typeof raw !== "string") return "";
   let text = raw;
   text = text.replace(/^#\s*AGENTS\.md instructions for[^\n]*\n+<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>\s*/gi, '');
   text = text.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, '');
@@ -76,6 +78,7 @@ function isPureReadProbeBlock(codeBody: string): boolean {
  * while stripping pure read-only exploratory probe blocks (ls/cat/pwd/grep/find/which) and system warnings.
  */
 export function cleanAssistantOutput(raw: string): string {
+  if (typeof raw !== "string") return "";
   let text = raw;
   // Strip system messages
   text = text.replace(/\[System Message\]:?[\s\S]*?\n\n/gi, '');
@@ -90,8 +93,9 @@ export function cleanAssistantOutput(raw: string): string {
  * Collapse newlines/whitespace and normalize mirror origin tags so titles stay single-line and never stack tags.
  */
 export function formatMirrorTitle(rawTitle: string, targetTag?: '[来自 Codex]' | '[来自 Antigravity]'): string {
-  const base = rawTitle
-    .replace(/\s*\[来自 (?:Codex|Antigravity)\]\s*/g, ' ')
+  const base = (typeof rawTitle === 'string' ? rawTitle : '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\[来自 (?:Codex|Antigravity)\]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const cleanBase = base || '对话接力';
@@ -105,6 +109,7 @@ export function normalizeTurns(turns: CleanTurn[]): CleanTurn[] {
   const normalized: CleanTurn[] = [];
 
   for (const turn of turns) {
+    if (typeof turn?.text !== 'string' || !['user', 'assistant'].includes(turn.role)) continue;
     const text = turn.text.trim();
     if (!text) continue;
 

@@ -1,7 +1,8 @@
+import { regularFile, safeId } from '../core/files.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
-import { AGY_PROJECTS_DIR, normRoot, isWithin } from '../core/paths.js';
+import { openDatabase } from "../core/sqlite.js";
+import { AGY_PROJECTS_DIR, normRoot, isWithin, validRoot } from '../core/paths.js';
 import { findStateDb } from '../harness/codex/index.js';
 
 export function findAntigravityProjectId(workspacePath: string): string | null {
@@ -15,15 +16,18 @@ export function findAntigravityProjectId(workspacePath: string): string | null {
     for (const f of files) {
       try {
         const full = path.join(AGY_PROJECTS_DIR, f);
+        if (!regularFile(full, AGY_PROJECTS_DIR)) continue;
         const json = JSON.parse(fs.readFileSync(full, 'utf8'));
         const resources = json.projectResources?.resources ?? [];
+        const id = json.id ?? path.basename(f, '.json');
+        if (!safeId(id) || !Array.isArray(resources)) continue;
         for (const r of resources) {
-          const uri = r.folderUri ?? r.gitFolder?.folderUri ?? r.workspaceRoot?.folderUri;
-          if (uri) {
+          const uri = r?.folderUri ?? r?.gitFolder?.folderUri ?? r?.workspaceRoot?.folderUri;
+          if (validRoot(uri)) {
             const root = normRoot(uri);
-            if (isWithin(target, root) || isWithin(root, target)) {
+            if (isWithin(target, root)) {
               if (!bestMatch || root.length > bestMatch.len) {
-                bestMatch = { id: json.id || path.basename(f, '.json'), len: root.length };
+                bestMatch = { id, len: root.length };
               }
             }
           }
@@ -42,7 +46,7 @@ export function findCodexProjectId(workspacePath: string): string | null {
   const target = normRoot(workspacePath);
 
   try {
-    const db = new Database(stateDbPath, { readonly: true, fileMustExist: true });
+    const db = openDatabase(stateDbPath, { readonly: true });
     try {
       const rows = db.prepare('SELECT project_id, path FROM project_roots').all() as Array<{
         project_id: string;
@@ -51,8 +55,9 @@ export function findCodexProjectId(workspacePath: string): string | null {
 
       let bestMatch: { id: string; len: number } | null = null;
       for (const row of rows) {
+        if (!safeId(row.project_id) || !validRoot(row.path)) continue;
         const root = normRoot(row.path);
-        if (isWithin(target, root) || isWithin(root, target)) {
+        if (isWithin(target, root)) {
           if (!bestMatch || root.length > bestMatch.len) {
             bestMatch = { id: row.project_id, len: root.length };
           }

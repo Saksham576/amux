@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import { privateDir, writeFileAtomic } from '../core/files.js';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ANTIGRAVITY_APP_DATA, AMUX_HOME } from '../core/paths.js';
@@ -18,7 +18,7 @@ export async function mirrorToAntigravity(session: MirrorSession): Promise<Mirro
   const title = formatMirrorTitle(session.title, '[来自 Codex]');
   const templateId = crypto.randomUUID();
   const directory = path.join(AMUX_HOME, 'imports');
-  fs.mkdirSync(directory, { recursive: true });
+  privateDir(directory, AMUX_HOME);
   let id = requestedId;
   try {
     // A native empty conversation uses the persistent SQLite store. Inline trajectory
@@ -34,10 +34,13 @@ export async function mirrorToAntigravity(session: MirrorSession): Promise<Mirro
     if (id !== requestedId) throw new Error('Antigravity 原生导入会话 ID 不匹配');
     const readback = await antigravityRequest('GetCascadeTrajectory', { cascadeId: id, trajectoryVerbosity: 3 });
     await antigravityRequest('UpdateConversationAnnotations', { cascadeId: id, annotations: { title }, mergeAnnotations: true });
+    if (readback.numTotalSteps !== undefined && readback.numTotalSteps !== session.turns.length) throw new Error('Antigravity 原生轮数不匹配');
     const actual = [...(readback.trajectory?.steps ?? [])];
     while (actual.length < (readback.numTotalSteps ?? 0)) {
       const page = await antigravityRequest('GetCascadeTrajectorySteps', { cascadeId: id, trajectoryVerbosity: 3, stepOffset: actual.length });
-      if (!page.steps?.length) break;
+      if (!Array.isArray(page?.steps) || !page.steps.length || page.steps.length > session.turns.length - actual.length) {
+        throw new Error("Antigravity 原生轮数不匹配");
+      }
       actual.push(...page.steps);
     }
     const matches = actual.length === session.turns.length && actual.every((step: any, i: number) =>
@@ -55,13 +58,13 @@ export async function mirrorToAntigravity(session: MirrorSession): Promise<Mirro
     if (!history.trajectorySummaries?.[id]) throw new Error('Antigravity 原生历史列表未找到导入会话');
     const brainDir = path.join(ANTIGRAVITY_APP_DATA, 'brain', id);
     const logsDir = path.join(brainDir, '.system_generated', 'logs');
-    fs.mkdirSync(logsDir, { recursive: true });
+    privateDir(logsDir, ANTIGRAVITY_APP_DATA);
     const transcriptContent = session.turns.map((turn, index) => JSON.stringify({
       step_index: index, type: turn.role === 'user' ? 'USER_INPUT' : 'PLANNER_RESPONSE',
       created_at: new Date(turn.timestamp || Date.now()).toISOString(), content: turn.text,
     })).join('\n') + '\n';
-    fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), transcriptContent);
-    fs.writeFileSync(path.join(logsDir, 'transcript_full.jsonl'), transcriptContent);
+    writeFileAtomic(path.join(logsDir, 'transcript.jsonl'), transcriptContent);
+    writeFileAtomic(path.join(logsDir, 'transcript_full.jsonl'), transcriptContent);
     const fp = sessionFingerprint(session);
     recordMirrorTarget(id, 'antigravity', session.sourceSessionId, session.turns.length, {
       fingerprint: fp, nativeReadbackVerifiedAt: Date.now(), nativeStorageVersion: 2,

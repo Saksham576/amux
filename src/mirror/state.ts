@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import Database from 'better-sqlite3';
-import { writeJson } from '../core/jsonl.js';
+import { openDatabase } from "../core/sqlite.js";
+import { isRecord, privateDir, regularFile, safeId, writeJson } from '../core/files.js';
 import type { MirrorSession } from './types.js';
 import path from 'node:path';
 import { AMUX_HOME } from '../core/paths.js';
@@ -35,11 +35,44 @@ interface PersistentState {
   sourceSyncMap: Record<string, SourceSyncInfo>;
 }
 
-function loadState(): PersistentState {
-  if (!fs.existsSync(STATE_FILE)) return { mirroredTargets: {}, sourceSyncMap: {} };
-  const state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as PersistentState;
-  if (!state.mirroredTargets || !state.sourceSyncMap) throw new Error('amux 镜像状态格式无效');
+const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const agent = (s: unknown) => s === "codex" || s === "antigravity";
+
+function loadState(writing = false): PersistentState {
+  const state: PersistentState = { mirroredTargets: Object.create(null), sourceSyncMap: Object.create(null) };
+  if (!regularFile(STATE_FILE, AMUX_HOME)) {
+    if (writing && fs.lstatSync(STATE_FILE, { throwIfNoEntry: false })) throw new Error("Invalid state file");
+    return state;
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
+  catch (error) {
+    if (!(error instanceof SyntaxError) && writing) throw error;
+  }
+  const targets = isRecord(raw) && isRecord(raw.mirroredTargets) ? raw.mirroredTargets : null;
+  const sources = isRecord(raw) && isRecord(raw.sourceSyncMap) ? raw.sourceSyncMap : null;
+  let damaged = !targets || !sources;
+  for (const [id, entry] of Object.entries(targets ?? {})) {
+    if (safeId(id) && validInfo(entry) && agent(entry.agent) && safeId(entry.sourceId) && count(entry.createdAt) &&
+        (entry.supersededAt === undefined || count(entry.supersededAt)) &&
+        (entry.preservedUserContinuation === undefined || typeof entry.preservedUserContinuation === 'boolean')) {
+      state.mirroredTargets[id] = entry as unknown as MirrorTargetInfo;
+    } else damaged = true;
+  }
+  for (const [id, entry] of Object.entries(sources ?? {})) {
+    if (safeId(id) && validInfo(entry) && agent(entry.targetAgent) && safeId(entry.targetSessionId) && count(entry.updatedAt)) {
+      state.sourceSyncMap[id] = entry as unknown as SourceSyncInfo;
+    } else damaged = true;
+  }
+  // Keep the original for recovery before a locked writer replaces damaged data.
+  if (writing && damaged) fs.copyFileSync(STATE_FILE, `${STATE_FILE}.corrupt-${crypto.randomUUID()}`, fs.constants.COPYFILE_EXCL);
   return state;
+}
+
+function validInfo(v: unknown): v is Record<string, unknown> {
+  return isRecord(v) && count(v.turnCount) && (v.fingerprint === undefined || typeof v.fingerprint === "string") &&
+    (v.nativeReadbackVerifiedAt === undefined || count(v.nativeReadbackVerifiedAt)) &&
+    (v.nativeStorageVersion === undefined || count(v.nativeStorageVersion));
 }
 
 export function sessionFingerprint(session: MirrorSession): string {
@@ -66,11 +99,13 @@ export function recordMirrorTarget(
   turnCount: number,
   verification: Verification = {}
 ): void {
-  fs.mkdirSync(AMUX_HOME, { recursive: true });
-  const lock = new Database(path.join(AMUX_HOME, 'state-lock.sqlite'), { timeout: 5000 });
+  if (!safeId(targetSessionId) || !agent(targetAgent)) throw new Error("Invalid mirror target");
+  if (!safeId(sourceSessionId) || !count(turnCount)) throw new Error("Invalid mirror source");
+  privateDir(AMUX_HOME);
+  const lock = openDatabase(path.join(AMUX_HOME, 'state-lock.sqlite'), { timeout: 5000 });
   try {
     lock.exec('BEGIN IMMEDIATE');
-    const state = loadState();
+    const state = loadState(true);
     const now = Date.now();
 
     state.mirroredTargets[targetSessionId] = {
@@ -206,11 +241,12 @@ export function markMirrorTargetSuperseded(
     fallback?: { agent: 'codex' | 'antigravity'; sourceId: string; turnCount: number };
   } = {}
 ): void {
-  fs.mkdirSync(AMUX_HOME, { recursive: true });
-  const lock = new Database(path.join(AMUX_HOME, 'state-lock.sqlite'), { timeout: 5000 });
+  if (!safeId(targetSessionId)) throw new Error("Invalid mirror target");
+  privateDir(AMUX_HOME);
+  const lock = openDatabase(path.join(AMUX_HOME, 'state-lock.sqlite'), { timeout: 5000 });
   try {
     lock.exec('BEGIN IMMEDIATE');
-    const state = loadState();
+    const state = loadState(true);
     const now = Date.now();
     const current = state.mirroredTargets[targetSessionId];
     if (current) {
